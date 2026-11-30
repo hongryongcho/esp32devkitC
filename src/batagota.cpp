@@ -15,6 +15,22 @@ const unsigned long FIRE_IGNITION_TIMEOUT_MS = 60000UL;
 const float SMOKE_DENSITY_ON_THRESHOLD_V = 0.35f;
 const float SMOKE_DENSITY_OFF_THRESHOLD_V = 0.25f;
 
+const unsigned long IGNITOR_CONFIRM_MS = 5000UL;
+const unsigned long IGNITOR_DROP_MS = 10000UL;
+const unsigned long IGNITOR_RECOVER_MS = 8000UL;
+const unsigned long IGNITOR_ASSIST_ON_MS = 2000UL;
+const unsigned long IGNITOR_ASSIST_OFF_MS = 15000UL;
+const unsigned long IGNITOR_ASSIST_MAX_MS = 60000UL;
+const unsigned long IGNITOR_REIGNITE_MAX_MS = 120000UL;
+const unsigned long IGNITOR_COLD_PERSIST_MS = 45000UL;
+const unsigned long IGNITOR_OVERHEAT_PERSIST_MS = 10000UL;
+const int16_t IGNITOR_OVERHEAT_MARGIN_DECI_C = 150;  // +15.0C
+const int16_t IGNITOR_FAST_RISE_DECI_C_PER_SEC = 20; // +2.0C/s
+const int16_t IGNITOR_FAST_FALL_DECI_C_PER_SEC = -15;// -1.5C/s
+const unsigned long IGNITOR_PATTERN_WINDOW_MS = 20000UL;
+const uint8_t IGNITOR_PATTERN_REPEAT_LIMIT = 3;
+const uint8_t IGNITOR_REIGNITE_RETRY_LIMIT = 3;
+
 int clampPercentToExtDacTarget(int percent)
 {
     if (percent < 0) {
@@ -586,6 +602,21 @@ void Batagota::stateInit()
     algoRuntime.ignitorTurnOnCommand = false;
     algoRuntime.ignitorTurnOffCommand = false;
     algoRuntime.fireIgnitionSequenceStarted = false;
+    algoRuntime.ignitorConditionStartMs = 0;
+    algoRuntime.ignitorPulseStartMs = 0;
+    algoRuntime.ignitorAssistStartMs = 0;
+    algoRuntime.ignitorLastSampleMs = 0;
+    algoRuntime.ignitorPrevNearDeciC = 0;
+    algoRuntime.ignitorPrevFarDeciC = 0;
+    algoRuntime.ignitorRateNearDeciCPerSec = 0;
+    algoRuntime.ignitorRateFarDeciCPerSec = 0;
+    algoRuntime.ignitorSampleValid = false;
+    algoRuntime.ignitorSawFastRise = false;
+    algoRuntime.ignitorPatternWindowStartMs = 0;
+    algoRuntime.ignitorUnstablePatternCount = 0;
+    algoRuntime.ignitorReigniteRetryCount = 0;
+    algoRuntime.ignitorLowTempStartMs = 0;
+    algoRuntime.ignitorOverheatStartMs = 0;
     algoRuntime.stateUartLogEnabled = false;
     algoRuntime.runCommandReservedArg1 = 0;
     algoRuntime.runCommandReservedArg2 = 0;
@@ -1161,6 +1192,15 @@ bool Batagota::executeRunCommand(const UartCommand& cmd)
         setState(targetState);
     }
 
+    // STOP(run target 2 -> IDLE): 점화를 즉시 정지하고 릴레이를 안전 OFF로 강제한다.
+    if (targetMainState == (uint16_t)MainState::IDLE) {
+        setIgnitorCommand(false);
+        algoRuntime.ignitorState = IgnitorState::OFF;
+        algoRuntime.ignitorTurnOnCommand = false;
+        algoRuntime.ignitorTurnOffCommand = false;
+        setRelayChannel(RelayOutputChannel::AC_RLY_IGNITOR, 0);
+    }
+
     // Manual run command can clear one-cycle TC over-max lock so requested state can be entered.
     algoRuntime.bypassTcOverMaxSafetyOnce = true;
 
@@ -1352,15 +1392,14 @@ void Batagota::autoControlPelletFeed(unsigned long nowMs)
 
 void Batagota::autoControlIgnitor(unsigned long nowMs)
 {
-    const bool forceIgnitionRelayOn =
-        (currentState == (uint16_t)FireSubState::IGNITION ||
-         currentState == (uint16_t)FireSubState::FIRING);
-    const bool smokeEnabled = (configManager.getActiveRecipeProfile().ignition.smoke_enable != 0);
-
-    // smoke_enable==0(disable)이면 Ignitor 완전 차단
     const RecipeStageProfile& recipe = configManager.getActiveRecipeProfile();
-    if (recipe.ignition.smoke_enable == 0 && !forceIgnitionRelayOn) {
-        // 모든 상태에서 Ignitor OFF, 상태머신도 OFF로 강제
+    const uint16_t mainState = (currentState / 1000U) * 1000U;
+    const bool combustionState =
+        (mainState == (uint16_t)MainState::FIRE ||
+         mainState == (uint16_t)MainState::HEAT ||
+         mainState == (uint16_t)MainState::COOK);
+
+    if (driveThermocoupleData == NULL || recipe.ignition.smoke_enable == 0 || !combustionState) {
         algoRuntime.ignitorState = IgnitorState::OFF;
         algoRuntime.ignitorTurnOnCommand = false;
         algoRuntime.ignitorTurnOffCommand = false;
@@ -1368,140 +1407,199 @@ void Batagota::autoControlIgnitor(unsigned long nowMs)
         return;
     }
 
-    // During FIRE_IGNITION/FIRE_FIRING, keep ignitor relay energized while
-    // ignition is expected to run.
-    if (forceIgnitionRelayOn && smokeEnabled &&
-        (algoRuntime.ignitorState == IgnitorState::OFF ||
-         algoRuntime.ignitorState == IgnitorState::OnGoing)) {
-        setRelayChannel(RelayOutputChannel::AC_RLY_IGNITOR, 1);
-        if (algoRuntime.ignitorState == IgnitorState::OFF) {
-            algoRuntime.ignitorState = IgnitorState::OnGoing;
+    const int16_t t1 = driveThermocoupleData[(uint8_t)ThermocoupleChannel::TC_NEAR_IGNITOR];
+    const int16_t t2 = driveThermocoupleData[(uint8_t)ThermocoupleChannel::TC_FAR_IGNITOR];
+    const float smoke = getExternalADCValue(ExternalADCInputChannel::EXT_ADC_0);
+
+    const int16_t igniteT1 = (int16_t)((int32_t)recipe.ignition.ignite_t1 * 10);
+    const int16_t igniteT2 = (int16_t)((int32_t)recipe.ignition.ignite_t2 * 10);
+    const int16_t keepT1 = (int16_t)((int32_t)recipe.ignition.reignite_t1 * 10);
+    const int16_t keepT2 = (int16_t)((int32_t)recipe.ignition.reignite_t2 * 10);
+    const int16_t keepRecoverT1 = (int16_t)((int32_t)keepT1 * 105 / 100);
+    const int16_t keepRecoverT2 = (int16_t)((int32_t)keepT2 * 105 / 100);
+    const int16_t severeLowT1 = (int16_t)((int32_t)keepT1 * 85 / 100);
+    const int16_t severeLowT2 = (int16_t)((int32_t)keepT2 * 85 / 100);
+    const bool smokeReady = (smoke >= IGNITOR_SMOKE_ADC0_READY_V);
+
+    if (!algoRuntime.ignitorSampleValid) {
+        algoRuntime.ignitorPrevNearDeciC = t1;
+        algoRuntime.ignitorPrevFarDeciC = t2;
+        algoRuntime.ignitorLastSampleMs = nowMs;
+        algoRuntime.ignitorSampleValid = true;
+    }
+
+    if (nowMs > algoRuntime.ignitorLastSampleMs) {
+        const unsigned long dtMs = nowMs - algoRuntime.ignitorLastSampleMs;
+        if (dtMs >= 500UL) {
+            algoRuntime.ignitorRateNearDeciCPerSec =
+                (int16_t)(((int32_t)(t1 - algoRuntime.ignitorPrevNearDeciC) * 1000L) / (int32_t)dtMs);
+            algoRuntime.ignitorRateFarDeciCPerSec =
+                (int16_t)(((int32_t)(t2 - algoRuntime.ignitorPrevFarDeciC) * 1000L) / (int32_t)dtMs);
+            algoRuntime.ignitorPrevNearDeciC = t1;
+            algoRuntime.ignitorPrevFarDeciC = t2;
+            algoRuntime.ignitorLastSampleMs = nowMs;
         }
     }
 
-    // Early return if state is OFF and no commands pending
-    if (algoRuntime.ignitorState == IgnitorState::OFF && 
-        !algoRuntime.ignitorTurnOnCommand && 
-        !algoRuntime.ignitorTurnOffCommand) {
-        return;
+    const bool overheatAbs =
+        (t1 >= igniteT1 + IGNITOR_OVERHEAT_MARGIN_DECI_C) ||
+        (t2 >= igniteT2 + IGNITOR_OVERHEAT_MARGIN_DECI_C);
+    const bool overheatRate =
+        (algoRuntime.ignitorRateNearDeciCPerSec >= IGNITOR_FAST_RISE_DECI_C_PER_SEC) ||
+        (algoRuntime.ignitorRateFarDeciCPerSec >= IGNITOR_FAST_RISE_DECI_C_PER_SEC);
+    const bool severeLow = (t1 < severeLowT1) || (t2 < severeLowT2);
+
+    if (overheatAbs || overheatRate) {
+        if (algoRuntime.ignitorOverheatStartMs == 0) {
+            algoRuntime.ignitorOverheatStartMs = nowMs;
+        }
+        setExternalDACChannel(ExternalDACOutputChannel::EXT_DAC_FAN_DAC, 250);
+    } else {
+        algoRuntime.ignitorOverheatStartMs = 0;
     }
 
-    // Fail-safe: without thermocouple feedback, never keep ignitor energized.
-    if (driveThermocoupleData == NULL) {
-        algoRuntime.ignitorState = IgnitorState::OFF;
-        algoRuntime.ignitorTurnOnCommand = false;
+    if (algoRuntime.ignitorTurnOffCommand) {
         algoRuntime.ignitorTurnOffCommand = false;
+        algoRuntime.ignitorTurnOnCommand = false;
+        algoRuntime.ignitorState = IgnitorState::OFF;
         setRelayChannel(RelayOutputChannel::AC_RLY_IGNITOR, 0);
         return;
     }
 
-    const int16_t nearIgnitorTc = driveThermocoupleData[(uint8_t)ThermocoupleChannel::TC_NEAR_IGNITOR];
-    const int16_t farIgnitorTc = driveThermocoupleData[(uint8_t)ThermocoupleChannel::TC_FAR_IGNITOR];
-    const float smokeDensityAdc0 = getExternalADCValue(ExternalADCInputChannel::EXT_ADC_0);
+    if (algoRuntime.ignitorTurnOnCommand && algoRuntime.ignitorState == IgnitorState::OFF) {
+        algoRuntime.ignitorTurnOnCommand = false;
+        algoRuntime.ignitorState = IgnitorState::OnGoing;
+        algoRuntime.ignitorOnStartMs = nowMs;
+        algoRuntime.ignitorConditionStartMs = 0;
+    }
 
-    const float igniteNearThresholdDeciC = (float)recipe.ignition.ignite_t1 * 10.0f;
-    const float igniteFarThresholdDeciC = (float)recipe.ignition.ignite_t2 * 10.0f;
-    const float reigniteNearThresholdDeciC = (float)recipe.ignition.reignite_t1 * 10.0f;
-    const float reigniteFarThresholdDeciC = (float)recipe.ignition.reignite_t2 * 10.0f;
+    if ((algoRuntime.ignitorRateNearDeciCPerSec >= IGNITOR_FAST_RISE_DECI_C_PER_SEC) ||
+        (algoRuntime.ignitorRateFarDeciCPerSec >= IGNITOR_FAST_RISE_DECI_C_PER_SEC)) {
+        algoRuntime.ignitorSawFastRise = true;
+        if (algoRuntime.ignitorPatternWindowStartMs == 0) {
+            algoRuntime.ignitorPatternWindowStartMs = nowMs;
+        }
+    }
 
-    // Temperature thresholds with 5% hysteresis (임계오차값)
-    const float NEAR_THRESHOLD = igniteNearThresholdDeciC;
-    const float FAR_THRESHOLD = igniteFarThresholdDeciC;
-    const float HYSTERESIS_RATIO = 0.95f;  // 5% 임계오차 허용
-    const float NEAR_THRESHOLD_WITH_HYSTERESIS = NEAR_THRESHOLD * HYSTERESIS_RATIO;
-    const float FAR_THRESHOLD_WITH_HYSTERESIS = FAR_THRESHOLD * HYSTERESIS_RATIO;
-    const float REIGNITE_NEAR_WITH_HYSTERESIS = reigniteNearThresholdDeciC * HYSTERESIS_RATIO;
-    const float REIGNITE_FAR_WITH_HYSTERESIS = reigniteFarThresholdDeciC * HYSTERESIS_RATIO;
-    
-    const bool nearReady = nearIgnitorTc >= NEAR_THRESHOLD;
-    const bool farReady = farIgnitorTc >= FAR_THRESHOLD;
-    const bool smokeReady = (smokeDensityAdc0 >= IGNITOR_SMOKE_ADC0_READY_V);
-    const bool maxOnTimedOut = (nowMs - algoRuntime.ignitorOnStartMs) >= IGNITOR_MAX_ON_MS;
-    
-    const bool nearHysteresisOk = nearIgnitorTc >= NEAR_THRESHOLD_WITH_HYSTERESIS;
-    const bool farHysteresisOk = farIgnitorTc >= FAR_THRESHOLD_WITH_HYSTERESIS;
-    const bool reigniteNearHysteresisOk = nearIgnitorTc >= REIGNITE_NEAR_WITH_HYSTERESIS;
-    const bool reigniteFarHysteresisOk = farIgnitorTc >= REIGNITE_FAR_WITH_HYSTERESIS;
+    if (algoRuntime.ignitorSawFastRise &&
+        ((algoRuntime.ignitorRateNearDeciCPerSec <= IGNITOR_FAST_FALL_DECI_C_PER_SEC) ||
+         (algoRuntime.ignitorRateFarDeciCPerSec <= IGNITOR_FAST_FALL_DECI_C_PER_SEC))) {
+        algoRuntime.ignitorUnstablePatternCount++;
+        algoRuntime.ignitorSawFastRise = false;
+    }
 
-    // State machine based on commands and temperature conditions
+    if (algoRuntime.ignitorPatternWindowStartMs != 0 &&
+        (nowMs - algoRuntime.ignitorPatternWindowStartMs) > IGNITOR_PATTERN_WINDOW_MS) {
+        algoRuntime.ignitorPatternWindowStartMs = nowMs;
+        algoRuntime.ignitorUnstablePatternCount = 0;
+        algoRuntime.ignitorSawFastRise = false;
+    }
+
     switch (algoRuntime.ignitorState) {
         case IgnitorState::OFF:
-            // OFF → 점화 명령 대기
-            if (algoRuntime.ignitorTurnOnCommand) {
-                algoRuntime.ignitorTurnOnCommand = false;
-                algoRuntime.ignitorOnStartMs = nowMs;
+            setRelayChannel(RelayOutputChannel::AC_RLY_IGNITOR, 0);
+            break;
 
-                if (forceIgnitionRelayOn) {
-                    // IGNITION/FIRING 단계에서는 recipe smoke_enable과 무관하게 점화 릴레이를 우선 ON
-                    algoRuntime.ignitorState = IgnitorState::OnGoing;
-                    setRelayChannel(RelayOutputChannel::AC_RLY_IGNITOR, 1);
-                    break;
+        case IgnitorState::OnGoing: {
+            setRelayChannel(RelayOutputChannel::AC_RLY_IGNITOR, 1);
+
+            const bool ignitionComplete = (t1 >= igniteT1) && (t2 >= igniteT2) && smokeReady;
+            if (ignitionComplete) {
+                if (algoRuntime.ignitorConditionStartMs == 0) {
+                    algoRuntime.ignitorConditionStartMs = nowMs;
                 }
-                
-                // Check temperature conditions to transition to next state
-                if (nearReady && !farReady) {
-                    // Near ready, Far not ready → OnGoing
-                    algoRuntime.ignitorState = IgnitorState::OnGoing;
-                    setRelayChannel(RelayOutputChannel::AC_RLY_IGNITOR, 1);
-                } else if (nearReady && farReady && smokeReady) {
-                    // Both ready → ON (발화)
-                    algoRuntime.ignitorState = IgnitorState::ON;
-                    setRelayChannel(RelayOutputChannel::AC_RLY_IGNITOR, 1);
-                } else {
-                    // Temperature not ready, stay OFF
+                if ((nowMs - algoRuntime.ignitorConditionStartMs) >= IGNITOR_CONFIRM_MS) {
+                    algoRuntime.ignitorState = IgnitorState::ON; // STABLE
+                    algoRuntime.ignitorConditionStartMs = 0;
                     setRelayChannel(RelayOutputChannel::AC_RLY_IGNITOR, 0);
                 }
+            } else {
+                algoRuntime.ignitorConditionStartMs = 0;
             }
-            break;
 
-        case IgnitorState::OnGoing:
-            // 점화 중: Near OK, Far Not Ready
-            setRelayChannel(RelayOutputChannel::AC_RLY_IGNITOR, 1);
-            
-            if (algoRuntime.ignitorTurnOffCommand) {
-                // 소화 명령 수신 시 OFF로 전환
-                algoRuntime.ignitorTurnOffCommand = false;
-                algoRuntime.ignitorState = IgnitorState::OffGoing;
-            } else if (farReady && smokeReady) {
-                // Far 온도 상승 → 발화 완료
-                algoRuntime.ignitorState = IgnitorState::ON;
-            } else if (maxOnTimedOut) {
-                // 점화 최대 시간 초과 → 안전하게 OFF
+            if (severeLow) {
+                if (algoRuntime.ignitorLowTempStartMs == 0) {
+                    algoRuntime.ignitorLowTempStartMs = nowMs;
+                }
+            } else {
+                algoRuntime.ignitorLowTempStartMs = 0;
+            }
+
+            const bool timeout = (nowMs - algoRuntime.ignitorOnStartMs) >= IGNITOR_REIGNITE_MAX_MS;
+            const bool coldPersist = (algoRuntime.ignitorLowTempStartMs != 0) &&
+                                     ((nowMs - algoRuntime.ignitorLowTempStartMs) >= IGNITOR_COLD_PERSIST_MS);
+            if (timeout || coldPersist || algoRuntime.ignitorReigniteRetryCount > IGNITOR_REIGNITE_RETRY_LIMIT) {
                 algoRuntime.ignitorState = IgnitorState::OFF;
                 setRelayChannel(RelayOutputChannel::AC_RLY_IGNITOR, 0);
+                setStateError((uint16_t)RelayOutputChannel::AC_RLY_IGNITOR);
             }
             break;
+        }
 
-        case IgnitorState::ON:
-            // 발화 상태: 온도 유지
-            setRelayChannel(RelayOutputChannel::AC_RLY_IGNITOR, 1);
-            
-            if (algoRuntime.ignitorTurnOffCommand) {
-                // 소화 명령 수신 시 OffGoing으로 전환
-                algoRuntime.ignitorTurnOffCommand = false;
-                algoRuntime.ignitorState = IgnitorState::OffGoing;
-            } else if (!reigniteFarHysteresisOk || !reigniteNearHysteresisOk) {
-                // FAR 온도 하강 → 소화 중으로 전환
-                algoRuntime.ignitorState = IgnitorState::OffGoing;
-            }
-            break;
-
-        case IgnitorState::OffGoing:
-            // 소화 중: FAR 온도 하강 대기
+        case IgnitorState::ON: {
             setRelayChannel(RelayOutputChannel::AC_RLY_IGNITOR, 0);
-            
-            if (!reigniteFarHysteresisOk) {
-                // FAR 온도가 충분히 내려감 → OFF 상태로 완료
-                algoRuntime.ignitorState = IgnitorState::OFF;
+            const bool belowKeep = (t1 < keepT1) || (t2 < keepT2) || !smokeReady;
+            if (belowKeep) {
+                if (algoRuntime.ignitorConditionStartMs == 0) {
+                    algoRuntime.ignitorConditionStartMs = nowMs;
+                }
+                if ((nowMs - algoRuntime.ignitorConditionStartMs) >= IGNITOR_DROP_MS) {
+                    algoRuntime.ignitorState = IgnitorState::OffGoing; // ASSIST
+                    algoRuntime.ignitorConditionStartMs = 0;
+                    algoRuntime.ignitorAssistStartMs = nowMs;
+                    algoRuntime.ignitorPulseStartMs = nowMs;
+                }
+            } else {
+                algoRuntime.ignitorConditionStartMs = 0;
             }
-            // 다시 ON 명령이 들어와도 현재는 OFF로 완전히 전환될 때까지 대기
+
+            if (algoRuntime.ignitorUnstablePatternCount >= IGNITOR_PATTERN_REPEAT_LIMIT) {
+                algoRuntime.ignitorState = IgnitorState::OnGoing; // REKINDLE
+                algoRuntime.ignitorOnStartMs = nowMs;
+                algoRuntime.ignitorReigniteRetryCount++;
+                algoRuntime.ignitorUnstablePatternCount = 0;
+            }
             break;
+        }
+
+        case IgnitorState::OffGoing: {
+            const unsigned long pulsePeriod = IGNITOR_ASSIST_ON_MS + IGNITOR_ASSIST_OFF_MS;
+            const unsigned long pulseElapsed = (nowMs - algoRuntime.ignitorPulseStartMs) % pulsePeriod;
+            const bool pulseOn = pulseElapsed < IGNITOR_ASSIST_ON_MS;
+            setRelayChannel(RelayOutputChannel::AC_RLY_IGNITOR, pulseOn ? 1 : 0);
+
+            const bool recovered = (t1 >= keepRecoverT1) && (t2 >= keepRecoverT2) && smokeReady;
+            if (recovered) {
+                if (algoRuntime.ignitorConditionStartMs == 0) {
+                    algoRuntime.ignitorConditionStartMs = nowMs;
+                }
+                if ((nowMs - algoRuntime.ignitorConditionStartMs) >= IGNITOR_RECOVER_MS) {
+                    algoRuntime.ignitorState = IgnitorState::ON;
+                    algoRuntime.ignitorConditionStartMs = 0;
+                    setRelayChannel(RelayOutputChannel::AC_RLY_IGNITOR, 0);
+                }
+            } else {
+                algoRuntime.ignitorConditionStartMs = 0;
+            }
+
+            const bool assistTimeout = (nowMs - algoRuntime.ignitorAssistStartMs) >= IGNITOR_ASSIST_MAX_MS;
+            if (severeLow || assistTimeout) {
+                algoRuntime.ignitorState = IgnitorState::OnGoing; // REKINDLE
+                algoRuntime.ignitorOnStartMs = nowMs;
+                algoRuntime.ignitorReigniteRetryCount++;
+            }
+            break;
+        }
 
         default:
-            // Unknown state → Safe OFF
             algoRuntime.ignitorState = IgnitorState::OFF;
             setRelayChannel(RelayOutputChannel::AC_RLY_IGNITOR, 0);
             break;
+    }
+
+    if (algoRuntime.ignitorOverheatStartMs != 0 &&
+        (nowMs - algoRuntime.ignitorOverheatStartMs) >= IGNITOR_OVERHEAT_PERSIST_MS) {
+        setStateError((uint16_t)RelayOutputChannel::AC_RLY_HEATER_1);
     }
 }
 
@@ -2228,12 +2326,26 @@ void Batagota::processStartComplete()
 
 void Batagota::processIdleWait()
 {
+    // IDLE 진입/유지 중에는 점화 관련 상태를 항상 OFF로 유지한다.
+    setIgnitorCommand(false);
+    algoRuntime.ignitorState = IgnitorState::OFF;
+    algoRuntime.ignitorTurnOnCommand = false;
+    algoRuntime.ignitorTurnOffCommand = false;
+    setRelayChannel(RelayOutputChannel::AC_RLY_IGNITOR, 0);
+
     // Serial.println("[IDLE_WAIT] Waiting for command");
     // Ready for command - no output
 }
 
 void Batagota::processIdleMonitor()
 {
+    // IDLE_MONITOR에서도 점화 릴레이 재점등이 없도록 안전 OFF를 유지한다.
+    setIgnitorCommand(false);
+    algoRuntime.ignitorState = IgnitorState::OFF;
+    algoRuntime.ignitorTurnOnCommand = false;
+    algoRuntime.ignitorTurnOffCommand = false;
+    setRelayChannel(RelayOutputChannel::AC_RLY_IGNITOR, 0);
+
     // Serial.println("[IDLE_MONITOR] Monitoring sensors");
     computeControlOutputs();
 }
@@ -2264,13 +2376,19 @@ void Batagota::processFireIgnition()
         algoRuntime.ignitorOnStartMs = millis();
     }
 
-    // IGNITION 단계에서는 점화 릴레이/에어펌프 릴레이를 동기 ON으로 유지
-    setRelayChannel(RelayOutputChannel::AC_RLY_IGNITOR, 1);
+    // IGNITION 단계에서는 에어펌프 릴레이를 ON 유지
     setRelayChannel(RelayOutputChannel::AC_RLY_AIRPUMP, 1);
 
-    // ignitor state가 OnGoing이 되면 FIRE_FIRING으로 전환
-    if (algoRuntime.ignitorState == IgnitorState::OnGoing) {
+    // 점화 제어가 수행 중이면 FIRE_FIRING으로 전환
+    if (algoRuntime.ignitorState == IgnitorState::OnGoing ||
+        algoRuntime.ignitorState == IgnitorState::OffGoing) {
         setState((uint16_t)FireSubState::FIRING);
+        return;
+    }
+
+    // 점화 완료(발화 안정) 시 HEAT 단계로 이행
+    if (algoRuntime.ignitorState == IgnitorState::ON) {
+        setState((uint16_t)HeatSubState::RAMP_UP);
         return;
     }
 
@@ -2291,10 +2409,10 @@ void Batagota::processFireFiring()
         // FIRING 단계에서도 에어펌프는 계속 ON 유지
         setRelayChannel(RelayOutputChannel::AC_RLY_AIRPUMP, 1);
 
-    // FIRE_FIRING: 실제 점화 중 상태 (OnGoing)
-    // 온도가 충분히 올라가서 ON 상태(발화)가 되면 STABILIZE로 전환
+    // FIRE_FIRING: 점화/보조점화 중 상태
+    // 온도가 충분히 올라가서 ON 상태(발화 안정)가 되면 HEAT로 전환
     if (algoRuntime.ignitorState == IgnitorState::ON) {
-        setState((uint16_t)FireSubState::STABILIZE);
+        setState((uint16_t)HeatSubState::RAMP_UP);
         return;
     }
 
@@ -2339,11 +2457,7 @@ void Batagota::processHeatRampUp()
     const int16_t t4 = driveThermocoupleData[(uint8_t)ThermocoupleChannel::TC_BACK_OVEN];
     const float oven_min = activeModeProfile.stages[0].targetTempC; // 예시: 첫 스테이지의 목표 온도 사용
 
-    // RAMP에서는 점화 릴레이는 OFF, 에어펌프는 ON 유지
-    algoRuntime.ignitorState = IgnitorState::OFF;
-    algoRuntime.ignitorTurnOnCommand = false;
-    algoRuntime.ignitorTurnOffCommand = false;
-    setRelayChannel(RelayOutputChannel::AC_RLY_IGNITOR, 0);
+    // RAMP에서도 점화 제어는 autoControlIgnitor()가 상태 기반으로 관리한다.
     setRelayChannel(RelayOutputChannel::AC_RLY_AIRPUMP, 1);
 
     setRelayChannel(RelayOutputChannel::AC_RLY_HEATER_1, 1);

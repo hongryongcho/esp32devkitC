@@ -436,6 +436,21 @@ private:
         bool fireIgnitionSequenceStarted = false;
         bool stateUartLogEnabled = false;
         bool bypassTcOverMaxSafetyOnce = false;     // One-shot bypass consumed by next stateUpdate safety check
+        unsigned long ignitorConditionStartMs = 0;
+        unsigned long ignitorPulseStartMs = 0;
+        unsigned long ignitorAssistStartMs = 0;
+        unsigned long ignitorLastSampleMs = 0;
+        int16_t ignitorPrevNearDeciC = 0;
+        int16_t ignitorPrevFarDeciC = 0;
+        int16_t ignitorRateNearDeciCPerSec = 0;
+        int16_t ignitorRateFarDeciCPerSec = 0;
+        bool ignitorSampleValid = false;
+        bool ignitorSawFastRise = false;
+        unsigned long ignitorPatternWindowStartMs = 0;
+        uint8_t ignitorUnstablePatternCount = 0;
+        uint8_t ignitorReigniteRetryCount = 0;
+        unsigned long ignitorLowTempStartMs = 0;
+        unsigned long ignitorOverheatStartMs = 0;
         // Last received run command parameters for traceability.
         // run arg1=hour, arg2=minute
         int32_t runCommandReservedArg1 = 0;

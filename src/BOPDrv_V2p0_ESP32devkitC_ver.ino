@@ -1820,8 +1820,14 @@ void TCA9534_Update(void)
       Set_TCA9534_FET_ch_Status(i, ioBoard.fet[i]); // Set FET status on TCA9534
     }
   }
-  
-  // LED 값은 더 이상 TCA9534 hw sel id 핀과 연계하지 않는다.
+
+  // LED values -> 0x21 P4~P7 only (P0~P3 HW SEL ID input 라인과 분리)
+  for (int i = 0; i < 4; i++) {
+    if (ioBoard.led[i] != ioBoardBackup.led[i]) {
+      ioBoardBackup.led[i] = ioBoard.led[i];
+      Set_TCA9534_LED_ch_Status(i, (uint8_t)ioBoard.led[i]);
+    }
+  }
 
   // Update Relay values to TCA9534 IO Expander
   for (int i = 0; i < 8; i++) {
@@ -2598,6 +2604,15 @@ void setup() {
   // I2C 초기화 완료 후 보드 ID 읽기 (WiFi 설정 전에 확인)
   TCA9534_Setup();      // IO Expander 초기화 (Board ID 읽기를 위해 먼저 실행)
   rSys.hw_bd_id_num = Get_Board_ID_Number();
+
+  uint8_t io21CfgBoot = Get_IO21_Config_Status();
+  uint8_t io21OutBoot = Get_IO21_Output_Port_Status();
+  uint8_t io21InBoot = Get_IO21_Raw_Port_Status();
+  Serial.printf("[HW BD ID BOOT] cfg=0x%02X out=0x%02X in=0x%02X id=%d\n",
+                io21CfgBoot,
+                io21OutBoot,
+                io21InBoot,
+                (int)(io21InBoot & 0x0F));
 
   // CAN 모드 결정
   bool isMasterMode = (rSys.hw_bd_id_num == 0);
