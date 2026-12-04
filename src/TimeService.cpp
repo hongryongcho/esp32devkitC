@@ -1,3 +1,4 @@
+#include "Console.h"
 #include "TimeService.h"
 #include <time.h>
 
@@ -17,24 +18,24 @@ void onTimer() {
 
 void TimeService::init() {
     configTime(9 * 3600, 0, "pool.ntp.org", "time.nist.gov");
-    Serial.println("NTP time configured.");
+    Console.println("NTP time configured.");
     struct tm timeinfo;
     int retry_count = 0;
     const int max_retries = 10;
-    Serial.print("Waiting for NTP time synchronization");
+    Console.print("Waiting for NTP time synchronization");
     while (!getLocalTime(&timeinfo) && retry_count < max_retries) {
         delay(500);
-        Serial.print(".");
+        Console.print(".");
         retry_count++;
     }
-    Serial.println();
+    Console.println();
     if (retry_count == max_retries) {
-        Serial.println("Failed to synchronize time with NTP server after multiple retries.");
+        Console.println("Failed to synchronize time with NTP server after multiple retries.");
     } else {
-        Serial.println("Time synchronized successfully with NTP server.");
+        Console.println("Time synchronized successfully with NTP server.");
         char timeStr[64];
         strftime(timeStr, sizeof(timeStr), "%Y-%m-%d %H:%M:%S", &timeinfo);
-        Serial.printf("Current time: %s\n", timeStr);
+        Console.printf("Current time: %s\n", timeStr);
     }
 }
 
@@ -44,13 +45,13 @@ void TimeService::start1msTimer() {
     timer = timerBegin(1000000);
 
     if (timer == NULL) {
-        Serial.println("Failed to start timer");
+        Console.println("Failed to start timer");
         return;
     }
 
     timerAttachInterrupt(timer, &onTimer);
     timerAlarm(timer, 1000, true, 0);
-    Serial.println("1ms Timer started with GPTimer API.");
+    Console.println("1ms Timer started with GPTimer API.");
 }
 
 bool TimeService::check1msFlag() {

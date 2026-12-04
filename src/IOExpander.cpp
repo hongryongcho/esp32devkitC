@@ -1,4 +1,6 @@
+#include "Console.h"
 #include "IOExpander.h"
+#include "HwMode.h"
 #include "IOBoard.h"
 #include "main.h"  // rSys 사용을 위한 main.h 추가
 #include <Arduino.h>
@@ -6,97 +8,61 @@
 // LED 출력 상태 추적을 위한 전역 변수
 static uint8_t led_output_state = 0x00;  // 핀 4,5,6,7의 출력 상태 추적
 
-IOExpander ioEx_FET(0x20, TCA9534::Config::OUT, TCA9534::Polarity::ORIGINAL);
-// 0x21: P0-P3 input(Board ID), P4-P7 output => 0x0F
-IOExpander ioEx_IO(0x21, static_cast<TCA9534::Config>(0x0F), TCA9534::Polarity::ORIGINAL);
-// 새 Relay 디바이스 추가
-IOExpander ioEx_Relay(0x22, TCA9534::Config::OUT, TCA9534::Polarity::ORIGINAL);
+IOExpander ioEx_FET(0x20);
+// 0x21: P0-P3 board ID inputs (kept at 1), P4-P7 LED outputs
+IOExpander ioEx_IO(0x21, 0x0F);
+IOExpander ioEx_Relay(0x22);
 
-IOExpander::IOExpander(uint8_t address, TCA9534::Config config, TCA9534::Polarity polarity)
-    : addr(address), cfg(config), pol(polarity), outputShadow(0x00) {}
+IOExpander::IOExpander(uint8_t address, uint8_t inMask)
+    : addr(address), inputMask(inMask), outputShadow(inMask) {}
 
 void IOExpander::begin(TwoWire &wire) {
-    ioex.attach(wire);
-    ioex.setDeviceAddress(addr);
-    ioex.config(cfg);
-    ioex.polarity(pol);
-    outputShadow = ioex.output();
-    
-    // 0x20 (FET) 의 경우 모든 출력을 0으로 초기화
-    if (addr == 0x20) {
-        Serial.println("Initializing 0x20 (FET) outputs to 0...");
-        outputShadow = 0x00;
-        ioex.output(outputShadow);  // 모든 핀을 LOW로 설정
-        Serial.println("All FET outputs set to 0");
-    }
-    
-    // 0x22 (Relay) 의 경우 모든 출력을 0으로 초기화 (FET와 동일)
-    if (addr == 0x22) {
-        Serial.println("Initializing 0x22 (Relay) outputs to 0...");
-        outputShadow = 0x00;
-        ioex.output(outputShadow);  // 모든 핀을 LOW로 설정
-        Serial.println("All Relay outputs set to 0");
-    }
-    
-    // 0x21: 운영 모드 설정 (P0-P3 INPUT, P4-P7 OUTPUT)
-    if (addr == 0x21) {
-        Serial.println("Forcing 0x21 config to 0x0F (P0-P3 input, P4-P7 output)...");
-        Wire.beginTransmission(addr);
-        Wire.write(0x03);  // Config register address
-        Wire.write(0x0F);  // P0-P3 INPUT, P4-P7 OUTPUT
-        uint8_t result = Wire.endTransmission();
-        Serial.printf("Direct config write result: %d\n", result);
-        delay(10);
-
-        // P4-P7 출력 초기값 LOW 유지
-        outputShadow &= 0x0F;
-        ioex.output(outputShadow);
-    }
-    
-    Serial.print("IOExpander (0x");
-    Serial.print(addr, HEX);
-    Serial.println(") initialized:");
-    Serial.print("  config  : ");
-    Serial.println(ioex.config(), HEX);
-    Serial.print("  polarity: ");
-    Serial.println(ioex.polarity(), HEX);
+    bus = &wire;
+    attached = true;
+    outputShadow = inputMask;          // all outputs 0 (FET/Relay/LED off), input pins 1
+    push();
+    Console.printf("PCF8574 0x%02X initialized: port <- 0x%02X\n", addr, outputShadow);
 }
 
 void IOExpander::write(uint8_t pin, bool level) {
     if (pin > 7) {
         return;
     }
-
-    // shadow 값도 같이 유지
     if (level) {
         outputShadow |= (1 << pin);
     } else {
         outputShadow &= ~(1 << pin);
     }
-
-    // 단일 비트 API의 라이브러리 동작 차이를 피하기 위해
-    // shadow 기반으로 포트 전체를 다시 써서 다른 채널 상태를 보존한다.
-    ioex.output(outputShadow);
+    if (!attached) return;
+    push();
 }
 
 void IOExpander::writePort(uint8_t value) {
     outputShadow = value;
-    ioex.output(outputShadow);
+    if (!attached) return;
+    push();
+}
+
+// One port write: [shadow | input pins], a single byte (PCF8574: no register byte).
+void IOExpander::push() {
+    const uint8_t v = outputShadow | inputMask;
+    bus->beginTransmission(addr);
+    bus->write(v);
+    const uint8_t rc = bus->endTransmission();
+    if (rc != 0) {
+        Console.printf("[HW] PCF8574 0x%02X write 0x%02X failed rc=%u\n", addr, v, rc);
+    }
 }
 
 uint8_t IOExpander::getOutputShadow() const {
     return outputShadow;
 }
+
 uint8_t IOExpander::readAll() {
-    return ioex.input();
-}
-
-uint8_t IOExpander::getConfig() {
-    return ioex.config();
-}
-
-uint8_t IOExpander::getPolarity() {
-    return ioex.polarity();
+    if (!attached) return 0;
+    while (bus->available()) bus->read();
+    if (bus->requestFrom(addr, (uint8_t)1) != 1) return 0xFF;
+    return (uint8_t)bus->read();
 }
 
 void TCA9534_Setup(void)
@@ -107,105 +73,51 @@ void TCA9534_Setup(void)
     ioEx_Relay.begin(Wire);
     ioBoard.loop_cnt=0;
     
-    // TCA9534 설정 확인 및 부트 검증 루프
     delay(100); // 초기화 후 안정화 시간
 
-    Serial.println("=====================================");
+    Console.println("=====================================");
 }
 
 uint8_t Get_TCA9534_FET_Status(void)
 {
     uint8_t status = ioEx_FET.readAll();
-    Serial.print("IOExpander(0x20) FET status: ");
-    Serial.println(status, BIN);
+    Console.print("IOExpander(0x20) FET status: ");
+    Console.println(status, BIN);
     return status;
 }
 uint8_t Get_TCA9534_Relay_Status(void)
 {
     uint8_t status = ioEx_Relay.readAll();
-    Serial.print("IOExpander(0x22) Relay status: ");
-    Serial.println(status, BIN);
+    Console.print("IOExpander(0x22) Relay status: ");
+    Console.println(status, BIN);
     return status;
 }
 uint8_t Get_TCA9534_INPUT_Status(void)
 {
     uint8_t status = ioEx_IO.readAll();
-    Serial.print("IOExpander(0x21) INPUT status: ");
-    Serial.println(status, BIN);
+    Console.print("IOExpander(0x21) INPUT status: ");
+    Console.println(status, BIN);
     return status;
 }
 
 
-// 0x21 Input 레지스터 raw 8비트 읽기
+// 0x21 pin levels (PCF8574 1-byte read, no write)
 uint8_t Get_IO21_Raw_Port_Status(void)
 {
-    uint8_t status = 0x00;
-
-    while (Wire.available()) {
-        Wire.read();
-    }
-
-    Wire.beginTransmission(0x21);
-    Wire.write(0x00);  // Input register address
-    Wire.endTransmission(false);  // repeated start
-    delay(2);
-
-    if (Wire.requestFrom(0x21, 1) > 0) {
-        status = Wire.read();
-    } else {
-        Serial.println("[ERROR] Failed to read Input register from 0x21");
-        status = 0xFF;
-    }
-
-    return status;
+    if (!ioEx_IO.isAttached()) return 0xFF;   // no I/O board: 0x21 untouched
+    return ioEx_IO.readAll();
 }
 
-// 0x21 Output 레지스터 raw 8비트 읽기
+// 0x21 last written port byte (PCF8574 has no output register to read)
 uint8_t Get_IO21_Output_Port_Status(void)
 {
-    uint8_t status = 0x00;
-
-    while (Wire.available()) {
-        Wire.read();
-    }
-
-    Wire.beginTransmission(0x21);
-    Wire.write(0x01);  // Output register address
-    Wire.endTransmission(false);  // repeated start
-    delay(2);
-
-    if (Wire.requestFrom(0x21, 1) > 0) {
-        status = Wire.read();
-    } else {
-        Serial.println("[ERROR] Failed to read Output register from 0x21");
-        status = 0xFF;
-    }
-
-    return status;
+    return ioEx_IO.getOutputShadow() | 0x0F;
 }
 
-// 0x21 Config 레지스터 raw 8비트 읽기
+// PCF8574 has no configuration register: P0-P3 used as inputs (kept 1), P4-P7 outputs
 uint8_t Get_IO21_Config_Status(void)
 {
-    uint8_t status = 0x00;
-
-    while (Wire.available()) {
-        Wire.read();
-    }
-
-    Wire.beginTransmission(0x21);
-    Wire.write(0x03);  // Config register address
-    Wire.endTransmission(false);  // repeated start
-    delay(2);
-
-    if (Wire.requestFrom(0x21, 1) > 0) {
-        status = Wire.read();
-    } else {
-        Serial.println("[ERROR] Failed to read Config register from 0x21");
-        status = 0xFF;
-    }
-
-    return status;
+    return 0x0F;
 }
 
 
@@ -219,7 +131,7 @@ int Get_Board_ID_Number(void)
 void Set_TCA9534_FET_ch_Status(uint8_t channel, uint8_t status)
 {
     if(channel > 7) {
-        Serial.println("Invalid channel for Set_TCA9534_FET_ch_Status");
+        Console.println("Invalid channel for Set_TCA9534_FET_ch_Status");
         return ; 
     }
     ioEx_FET.write(channel, status & 0x01);
@@ -229,7 +141,7 @@ void Set_TCA9534_FET_ch_Status(uint8_t channel, uint8_t status)
 void Set_TCA9534_Relay_ch_Status(uint8_t channel, uint8_t status)
 {
     if(channel > 7) {
-        Serial.println("Invalid channel for Set_TCA9534_Relay_ch_Status");
+        Console.println("Invalid channel for Set_TCA9534_Relay_ch_Status");
         return ; 
     }
     ioEx_Relay.write(channel, status & 0x01);
@@ -239,7 +151,7 @@ void Set_TCA9534_Relay_ch_Status(uint8_t channel, uint8_t status)
 void Set_TCA9534_LED_ch_Status(uint8_t channel, uint8_t status)
 {
     if(channel > 3) {
-        Serial.println("Invalid channel for Set_TCA9534_LED_ch_Status");
+        Console.println("Invalid channel for Set_TCA9534_LED_ch_Status");
         return;
     }
     
@@ -266,7 +178,7 @@ void Set_TCA9534_LED_ch_Status(uint8_t channel, uint8_t status)
 uint8_t Set_TCA9534_Relay_Status(uint8_t status)
 {
     ioEx_Relay.writePort(status);
-    return Get_TCA9534_Relay_Status();
+    return ioEx_Relay.getOutputShadow();
 }
 uint8_t Set_TCA9534_OUTPUT_Status(uint8_t channel, uint8_t status)
 {
@@ -299,7 +211,7 @@ uint8_t Set_TCA9534_OUTPUT_Status(uint8_t channel, uint8_t status)
         }
     }
     else {
-        Serial.println("Invalid channel for Set_TCA9534_OUTPUT_Status");
+        Console.println("Invalid channel for Set_TCA9534_OUTPUT_Status");
         return 0xFF; // Error code
     }
     return Get_TCA9534_INPUT_Status();
@@ -318,6 +230,6 @@ void TCA9534_FET_TestLoop(void)
     else ioBoard.loop_cnt=0;
     ioEx_FET.write(channel, dir);
     uint8_t inputs = ioEx_IO.readAll();
-    // Serial.print("IOExpander(0x21) inputs (0~3): ");
-    // Serial.println(inputs & 0x0F, BIN);
+    // Console.print("IOExpander(0x21) inputs (0~3): ");
+    // Console.println(inputs & 0x0F, BIN);
 }

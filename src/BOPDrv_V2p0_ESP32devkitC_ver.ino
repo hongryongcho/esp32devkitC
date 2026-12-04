@@ -1,19 +1,25 @@
+#include "Console.h"
+#include "HwMode.h"
 #include "main.h"
 #include <WiFi.h>
 #include <ArduinoJson.h>
 #include <Adafruit_MAX31856.h>
 #include <Preferences.h>
 #include "batagota.h"
+#include "SerialProtocol.h"
+#include "Version.h"         // FIRMWARE_VERSION "MAJOR.MINOR.PATCH"
 
 // 빌드 정보 매크로
 #define COMPILE_DATE __DATE__
 #define COMPILE_TIME __TIME__
 #define BUILD_TIMESTAMP COMPILE_DATE " " COMPILE_TIME
-#define FIRMWARE_VERSION "v2.0.1"
 #define COMPILER_INFO "ESP32-Arduino"
 
 // 빌드 타임스탬프 함수 선언 (정의는 구조체 이후에)
 uint32_t getBuildTimestamp32();
+
+// PC 링크(UART0) 속도. ROM 부트 로그는 115200으로 나오므로 부팅 직후 몇 줄은 깨져 보일 수 있다.
+static constexpr uint32_t kSerialBaud = 921600;
 
 // CAN 통신 설정
 #define CAN_MESSAGE_COUNT 10  // CAN 메시지 개수 (빌드 타임스탬프 추가로 1개 증가)
@@ -309,7 +315,7 @@ volatile bool canInterruptFlag = false;            // CAN interrupt 발생 플�
 
 bool loadCanCommEnableFlag() {
   if (!g_canPreferences.begin(CAN_PREF_NAMESPACE, false)) {
-    Serial.println("[CAN CFG] NVS open failed. Default=DISABLED");
+    Console.println("[CAN CFG] NVS open failed. Default=DISABLED");
     return false;
   }
 
@@ -321,7 +327,7 @@ bool loadCanCommEnableFlag() {
 
 void saveCanCommEnableFlag(bool enabled) {
   if (!g_canPreferences.begin(CAN_PREF_NAMESPACE, false)) {
-    Serial.println("[CAN CFG] NVS open failed. Save skipped");
+    Console.println("[CAN CFG] NVS open failed. Save skipped");
     return;
   }
 
@@ -351,7 +357,7 @@ void setCanCommEnable(bool enabled, const char* reason, bool persist) {
     saveCanCommEnableFlag(enabled);
   }
 
-  Serial.printf("[CAN CFG] CAN communication %s (reason=%s, persist=%s)\n",
+  Console.printf("[CAN CFG] CAN communication %s (reason=%s, persist=%s)\n",
           enabled ? "ENABLED" : "DISABLED",
           reason,
           persist ? "YES" : "NO");
@@ -359,7 +365,7 @@ void setCanCommEnable(bool enabled, const char* reason, bool persist) {
 
 bool loadMqttLogEnableFlag() {
   if (!g_canPreferences.begin(CAN_PREF_NAMESPACE, false)) {
-    Serial.println("[MQTT CFG] NVS open failed. Default=ENABLED");
+    Console.println("[MQTT CFG] NVS open failed. Default=ENABLED");
     return true;
   }
 
@@ -370,7 +376,7 @@ bool loadMqttLogEnableFlag() {
 
 void saveMqttLogEnableFlag(bool enabled) {
   if (!g_canPreferences.begin(CAN_PREF_NAMESPACE, false)) {
-    Serial.println("[MQTT CFG] NVS open failed. Save skipped");
+    Console.println("[MQTT CFG] NVS open failed. Save skipped");
     return;
   }
 
@@ -385,7 +391,7 @@ void setMqttLogEnable(bool enabled, const char* reason, bool persist) {
     saveMqttLogEnableFlag(enabled);
   }
 
-  Serial.printf("[MQTT CFG] MQTT log %s (reason=%s, persist=%s)\n",
+  Console.printf("[MQTT CFG] MQTT log %s (reason=%s, persist=%s)\n",
                 enabled ? "ENABLED" : "DISABLED",
                 reason,
                 persist ? "YES" : "NO");
@@ -395,19 +401,19 @@ void setMqttLogEnable(bool enabled, const char* reason, bool persist) {
 void IRAM_ATTR canRxInterruptHandler() {
     canInterruptFlag = true;
     // ISR에서는 최소한의 작업만 수행
-    // Serial.print("!");  // CAN interrupt 발생 표시
+    // Console.print("!");  // CAN interrupt 발생 표시
 }
 
 // CAN 수신 데이터 처리 함수 (canPacketManager 사용하지 않으므로 여기에 남겨둠)
 void processCAN_RX_Interrupt() {
     if (!canService.hasMessage()) {
         // 메시지가 없는 경우에도 표시
-        // Serial.print("x");  // 메시지 없음 표시
+        // Console.print("x");  // 메시지 없음 표시
         return;
     }
     
     // 메시지 수신됨 표시
-    // Serial.print(".");  // 메시지 수신 표시
+    // Console.print(".");  // 메시지 수신 표시
     
     unsigned long currentTime = millis();
     uint32_t receivedId = canService.getLastMessageId();
@@ -415,12 +421,12 @@ void processCAN_RX_Interrupt() {
     uint8_t length = canService.getLastMessageLength();
     
     // 수신된 메시지 정보 출력
-    // Serial.printf("\nCAN RX: ID=0x%03X, Len=%d, Data=[", receivedId, length);
+    // Console.printf("\nCAN RX: ID=0x%03X, Len=%d, Data=[", receivedId, length);
     // for (int i = 0; i < length; i++) {
-    //     Serial.printf("%02X", data[i]);
-    //     if (i < length - 1) Serial.print(" ");
+    //     Console.printf("%02X", data[i]);
+    //     if (i < length - 1) Console.print(" ");
     // }
-    // Serial.println("]");
+    // Console.println("]");
     
     // Board ID 추출 수정
     uint8_t boardId = 0;
@@ -432,7 +438,7 @@ void processCAN_RX_Interrupt() {
         boardId = 0;  // MASTER = Board 0
         messageIndex = receivedId - 0x100;  // 0~(CAN_MESSAGE_COUNT-1)
         validId = true;
-        // Serial.printf("CAN RX: MASTER message - Board ID=%d, Message Index=%d\n", boardId, messageIndex);
+        // Console.printf("CAN RX: MASTER message - Board ID=%d, Message Index=%d\n", boardId, messageIndex);
     }
     // SLAVE 메시지 범위: 0x200~0x208 (Board 1), 0x300~0x308 (Board 2), etc.
     else if (receivedId >= 0x200 && receivedId <= 0x1F08) {  // SLAVE 16까지: 0x200 + 15*0x100 + 8 = 0x1F08
@@ -442,13 +448,13 @@ void processCAN_RX_Interrupt() {
         // Message Index 범위 체크
         if (messageIndex <= (CAN_MESSAGE_COUNT - 1)) {
             validId = true;
-            // Serial.printf("CAN RX: SLAVE message - Board ID=%d, Message Index=%d\n", boardId, messageIndex);
+            // Console.printf("CAN RX: SLAVE message - Board ID=%d, Message Index=%d\n", boardId, messageIndex);
         } else {
-            // Serial.printf("CAN RX: Invalid SLAVE message index %d (Board %d)\n", messageIndex, boardId);
+            // Console.printf("CAN RX: Invalid SLAVE message index %d (Board %d)\n", messageIndex, boardId);
         }
     }
     else {
-        // Serial.printf("CAN RX: Unknown ID range 0x%03X (expected: 0x100-0x108 or 0x200-0x1F08)\n", receivedId);
+        // Console.printf("CAN RX: Unknown ID range 0x%03X (expected: 0x100-0x108 or 0x200-0x1F08)\n", receivedId);
         return;
     }
     
@@ -458,19 +464,19 @@ void processCAN_RX_Interrupt() {
     
     // 자기 자신의 메시지는 무시
     if (boardId == rSys.hw_bd_id_num) {
-        // Serial.printf("CAN RX: Ignoring own message from Board %d\n", boardId);
+        // Console.printf("CAN RX: Ignoring own message from Board %d\n", boardId);
         return;
     }
     
-    // Serial.printf("CAN RX: Extracted Board ID=%d from ID=0x%03X\n", boardId, receivedId);
+    // Console.printf("CAN RX: Extracted Board ID=%d from ID=0x%03X\n", boardId, receivedId);
     
     // 유효한 Board ID 범위 체크
     if (boardId >= MAX_CAN_BOARDS) {
-        // Serial.printf("CAN RX: Invalid Board ID %d (max=%d)\n", boardId, MAX_CAN_BOARDS);
+        // Console.printf("CAN RX: Invalid Board ID %d (max=%d)\n", boardId, MAX_CAN_BOARDS);
         return;
     }
     
-    // Serial.printf("CAN RX: Message index=%d for Board %d\n", messageIndex, boardId);
+    // Console.printf("CAN RX: Message index=%d for Board %d\n", messageIndex, boardId);
     
     // 수신 데이터를 해당 보드 버퍼에 저장
     int bufferOffset = messageIndex * 8;
@@ -481,7 +487,7 @@ void processCAN_RX_Interrupt() {
     canRxData[boardId].lastRxId = receivedId;
     canRxData[boardId].messageCount++;
     
-    // Serial.printf("CAN RX: Stored %d bytes at offset %d for Board %d (msg count=%d)\n", 
+    // Console.printf("CAN RX: Stored %d bytes at offset %d for Board %d (msg count=%d)\n", 
     //               copyLength, bufferOffset, boardId, canRxData[boardId].messageCount);
     
     // 모든 메시지 수신 완료 시 센서 데이터 구조체로 복사
@@ -533,7 +539,7 @@ void resetSlavePacket(uint8_t slaveIndex) {
     }
     packetStartTime[slaveIndex] = 0;
     slaveDataValid[slaveIndex] = false;
-    Serial.printf("SLAVE %d: Packet reset\n", slaveIndex + 1);
+    Console.printf("SLAVE %d: Packet reset\n", slaveIndex + 1);
 }
 
 bool isPacketComplete(uint8_t slaveIndex) {
@@ -555,7 +561,7 @@ void checkPacketTimeouts() {
         // 패킷 시작 후 5초 타임아웃
         if (packetStartTime[i] > 0 && 
             (currentTime - packetStartTime[i]) > 5000) {
-            Serial.printf("SLAVE %d: Packet timeout (%d/%d messages)\n", 
+            Console.printf("SLAVE %d: Packet timeout (%d/%d messages)\n", 
                          i + 1, packetMessageCount[i], CAN_MESSAGE_COUNT);
             resetSlavePacket(i);
         }
@@ -563,7 +569,7 @@ void checkPacketTimeouts() {
         // 완성된 패킷의 노후화 체크 (30초)
         if (slaveDataValid[i] && 
             (currentTime - slaveDataUpdateTime[i]) > 30000) {
-            Serial.printf("SLAVE %d: Data expired - reset\n", i + 1);
+            Console.printf("SLAVE %d: Data expired - reset\n", i + 1);
             slaveDataValid[i] = false;
             canSlaveResponseReceived[i] = false;
         }
@@ -632,7 +638,7 @@ void handleCANSlaveInterruptBased() {
         // interrupt가 없는 경우 주기적으로 표시
         static unsigned long lastNoIntTime = 0;
         if (currentTime - lastNoIntTime >= 3000) {  // 3초마다
-            Serial.print("_");  // interrupt 없음 표시
+            Console.print("_");  // interrupt 없음 표시
             lastNoIntTime = currentTime;
         }
     }
@@ -655,7 +661,7 @@ void handleCANSlaveInterruptBased() {
                 myCanId = 0x200 + ((rSys.hw_bd_id_num - 1) * 0x100);  // SLAVE: 0x200, 0x300, etc.
             }
             
-            // Serial.printf("\nCAN SLAVE %d: Starting TX after Board %d (50ms delay)\n", 
+            // Console.printf("\nCAN SLAVE %d: Starting TX after Board %d (50ms delay)\n", 
             //              rSys.hw_bd_id_num, canTxControl.prevBoardId);
             
             if (canPacketManager.startSequentialTransmission(myCanId, &sensorPacket)) {
@@ -690,16 +696,16 @@ void initInternalADC() {
   analogReadResolution(12);
   // ADC 감쇠 설정 (0-3.3V 범위)
   analogSetAttenuation(ADC_11db);
-  Serial.println("Internal ADC initialized with 6 valid channels (ADC1 only)");
-  Serial.print("Valid ADC pins: ");
+  Console.println("Internal ADC initialized with 6 valid channels (ADC1 only)");
+  Console.print("Valid ADC pins: ");
   for (int i = 0; i < 8; i++) {
     if (ADC_VALID[i]) {
-      Serial.print(ADC_PINS[i]);
-      Serial.print(" ");
+      Console.print(ADC_PINS[i]);
+      Console.print(" ");
     }
   }
-  Serial.println();
-  Serial.println("Note: GPIO27 and GPIO12 skipped to avoid Wi-Fi conflict");
+  Console.println();
+  Console.println("Note: GPIO27 and GPIO12 skipped to avoid Wi-Fi conflict");
 }
 
 // DAC 초기화 함수
@@ -710,13 +716,13 @@ void initInternalDAC() {
   }
   // DAC 해상도 설정 (8비트)
   // analogWriteResolution(8);  // ESP32에서는 자동으로 8비트
-  Serial.println("Internal DAC initialized with 2 channels");
-  Serial.print("DAC pins: ");
+  Console.println("Internal DAC initialized with 2 channels");
+  Console.print("DAC pins: ");
   for (int i = 0; i < 2; i++) {
-    Serial.print(DAC_PINS[i]);
-    Serial.print(",");
+    Console.print(DAC_PINS[i]);
+    Console.print(",");
   }
-  Serial.println();
+  Console.println();
 }
 
 // SLAVE 모드용 8채널 ADC 초기화 함수 (WiFi 충돌 무시)
@@ -732,35 +738,37 @@ void initInternalADC_AllChannels() {
   analogReadResolution(12);
   // ADC 감쇠 설정 (0-3.3V 범위)
   analogSetAttenuation(ADC_11db);
-  Serial.println("Internal ADC initialized with 8 channels (SLAVE mode - WiFi disabled)");
-  Serial.print("ADC pins: ");
+  Console.println("Internal ADC initialized with 8 channels (SLAVE mode - WiFi disabled)");
+  Console.print("ADC pins: ");
   for (int i = 0; i < 8; i++) {
-    Serial.print(ADC_PINS_ALL[i]);
-    Serial.print(" ");
+    Console.print(ADC_PINS_ALL[i]);
+    Console.print(" ");
   }
-  Serial.println();
-  Serial.println("Note: All ADC channels active (including GPIO27, GPIO12)");
+  Console.println();
+  Console.println("Note: All ADC channels active (including GPIO27, GPIO12)");
 }
 
 // GPIO 입출력 초기화 함수
 void initGPIO() {
   WiFiConfig& cfg = configManager.getConfig();
   
-  Serial.println("GPIO initialization with modes:");
+  Console.println("GPIO initialization with modes:");
   
   // GPIO 출력 핀 초기화 (모드별)
   for (int i = 0; i < 2; i++) {
     if (cfg.gpo_mode[i] == GPO_PWM) { // PWM 모드
       // PWM 채널 설정 (8비트, 1kHz)
       if (!ledcAttachChannel(GPIO_OUT_PINS[i], 1000, 8, i)) {
-        Serial.printf("  GPIO%d (OUT%d): PWM attach failed\n", GPIO_OUT_PINS[i], i);
+        Console.printf("  GPIO%d (OUT%d): PWM attach failed\n", GPIO_OUT_PINS[i], i);
       }
       ledcWriteChannel(i, 0); // 초기값 0% duty
-      Serial.printf("  GPIO%d (OUT%d): PWM mode (1kHz, 8bit)\n", GPIO_OUT_PINS[i], i);
+      Console.printf("  GPIO%d (OUT%d): PWM mode (1kHz, 8bit)\n", GPIO_OUT_PINS[i], i);
     } else { // GPO 모드 (기본)
       pinMode(GPIO_OUT_PINS[i], OUTPUT);
-      digitalWrite(GPIO_OUT_PINS[i], HIGH); // 초기값 HIGH
-      Serial.printf("  GPIO%d (OUT%d): GPO mode\n", GPIO_OUT_PINS[i], i);
+      // 초기값 LOW: ioBoard.gpo[] starts at 0 and updateGPIOOutputs() writes only on a change, so a
+      // HIGH start left the pins HIGH (shown as 0) until the first GPO command.
+      digitalWrite(GPIO_OUT_PINS[i], LOW);
+      Console.printf("  GPIO%d (OUT%d): GPO mode\n", GPIO_OUT_PINS[i], i);
     }
   }
   
@@ -774,14 +782,14 @@ void initGPIO() {
       } else {
         attachInterrupt(digitalPinToInterrupt(GPIO_IN_PINS[i]), pulseCounterISR1, RISING);
       }
-      Serial.printf("  GPIO%d (IN%d): FREQ mode with interrupt\n", GPIO_IN_PINS[i], i);
+      Console.printf("  GPIO%d (IN%d): FREQ mode with interrupt\n", GPIO_IN_PINS[i], i);
     } else { // GPI 모드 (기본)
       pinMode(GPIO_IN_PINS[i], INPUT_PULLUP);
-      Serial.printf("  GPIO%d (IN%d): GPI mode (pullup)\n", GPIO_IN_PINS[i], i);
+      Console.printf("  GPIO%d (IN%d): GPI mode (pullup)\n", GPIO_IN_PINS[i], i);
     }
   }
   
-  Serial.println("GPIO initialization complete");
+  Console.println("GPIO initialization complete");
 }
 
 // GPIO 입력 읽기 함수
@@ -835,7 +843,7 @@ void updateGPIOOutputs() {
         ledcWriteChannel(i, pwmValue);
         ioBoard.pwm[i] = pwmValue;  // PWM 값을 ioBoard에 기록
         if (shouldLog) {
-          Serial.printf("GPIO OUT%d (GPIO%d) PWM: %d->%d (%.1f%%) ", 
+          Console.printf("GPIO OUT%d (GPIO%d) PWM: %d->%d (%.1f%%) ", 
                         i, GPIO_OUT_PINS[i], currentValue, targetValue, 
                         (targetValue * 100.0 / 255.0));
         }
@@ -843,7 +851,7 @@ void updateGPIOOutputs() {
         digitalWrite(GPIO_OUT_PINS[i], targetValue ? HIGH : LOW);
         ioBoard.pwm[i] = 0;  // GPO 모드에서는 PWM 값을 0으로 설정
         if (shouldLog) {
-          Serial.printf("GPIO OUT%d (GPIO%d) GPO: %d->%d ", 
+          Console.printf("GPIO OUT%d (GPIO%d) GPO: %d->%d ", 
                         i, GPIO_OUT_PINS[i], currentValue, targetValue);
         }
       }
@@ -855,7 +863,7 @@ void updateGPIOOutputs() {
   
   if (shouldLog && hasChanged) {
     lastLogTime = currentTime;
-    Serial.println();
+    Console.println();
   }
 }
 
@@ -863,31 +871,31 @@ void updateGPIOOutputs() {
 void printGPIOValues() {
   WiFiConfig& cfg = configManager.getConfig();
   
-  Serial.println("=== GPIO Status ===");
+  Console.println("=== GPIO Status ===");
   
   // 출력 핀 상태
-  Serial.print("OUT: ");
+  Console.print("OUT: ");
   for (int i = 0; i < 2; i++) {
     if (cfg.gpo_mode[i] == GPO_PWM) { // PWM 모드
-      Serial.printf("GPIO%d(PWM)=%d(%.1f%%) ", 
+      Console.printf("GPIO%d(PWM)=%d(%.1f%%) ", 
                     GPIO_OUT_PINS[i], ioBoard.gpo[i], 
                     (ioBoard.gpo[i] * 100.0 / 255.0));
     } else { // GPO 모드
-      Serial.printf("GPIO%d(GPO)=%d ", GPIO_OUT_PINS[i], ioBoard.gpo[i]);
+      Console.printf("GPIO%d(GPO)=%d ", GPIO_OUT_PINS[i], ioBoard.gpo[i]);
     }
   }
-  Serial.println();
+  Console.println();
   
   // 입력 핀 상태
-  Serial.print("IN:  ");
+  Console.print("IN:  ");
   for (int i = 0; i < 2; i++) {
     if (cfg.gpi_mode[i] == GPI_FREQ) { // FREQ 모드
-      Serial.printf("GPIO%d(FREQ)=%.2fHz ", GPIO_IN_PINS[i], ioBoard.freq[i]);
+      Console.printf("GPIO%d(FREQ)=%.2fHz ", GPIO_IN_PINS[i], ioBoard.freq[i]);
     } else { // GPI 모드
-      Serial.printf("GPIO%d(GPI)=%d ", GPIO_IN_PINS[i], ioBoard.gpi[i]);
+      Console.printf("GPIO%d(GPI)=%d ", GPIO_IN_PINS[i], ioBoard.gpi[i]);
     }
   }
-  Serial.println("==================");
+  Console.println("==================");
 }
 
 // 내부 ADC 읽기 함수
@@ -1041,7 +1049,7 @@ void updateInternalDAC() {
         // 1초마다 로그 출력
         // if (shouldLog) {
         //   float voltage = (dacValue * DAC_REFERENCE_VOLTAGE) / DAC_RESOLUTION;
-        //   Serial.printf("Internal DAC CH%d: %.0f->%.0f(%d,%.3fV) ", 
+        //   Console.printf("Internal DAC CH%d: %.0f->%.0f(%d,%.3fV) ", 
         //                 i, targetValue, nextValue, dacValue, voltage);
         // }
       }
@@ -1058,7 +1066,7 @@ void updateInternalDAC() {
 // PWM 값 설정 함수
 void setPWMValue(int channel, int value) {
   if (channel < 0 || channel >= 2) {
-    Serial.printf("[PWM] Invalid channel: %d (0-1 allowed)\n", channel);
+    Console.printf("[PWM] Invalid channel: %d (0-1 allowed)\n", channel);
     return;
   }
   
@@ -1066,7 +1074,7 @@ void setPWMValue(int channel, int value) {
   
   // PWM 모드가 아닌 경우 경고
   if (cfg.gpo_mode[channel] != GPO_PWM) {
-    Serial.printf("[PWM] Warning: GPIO%d is not in PWM mode\n", channel);
+    Console.printf("[PWM] Warning: GPIO%d is not in PWM mode\n", channel);
     return;
   }
   
@@ -1078,7 +1086,7 @@ void setPWMValue(int channel, int value) {
   ioBoard.pwm[channel] = pwmValue;
   ioBoard.gpo[channel] = pwmValue;  // gpo 값도 동기화
   
-  Serial.printf("[PWM] CH%d set to %d (%.1f%%)\n", 
+  Console.printf("[PWM] CH%d set to %d (%.1f%%)\n", 
                 channel, pwmValue, (pwmValue * 100.0 / 255.0));
 }
 
@@ -1224,7 +1232,7 @@ void Buzzer_Test_Loop_100mSec(void)
 
   if (testTick == 0 && !g_buzzer.active && g_buzzer.repeatRemaining == 0) {
     beepON(testCount, testIndex);
-    Serial.printf("[BUZZER TEST] start count=%u index=%u\n", testCount, testIndex);
+    Console.printf("[BUZZER TEST] start count=%u index=%u\n", testCount, testIndex);
     testIndex = (testIndex + 1) & 0x0F;
   }
 
@@ -1239,7 +1247,7 @@ void Buzzer_Test_Loop_100mSec(void)
 
 // 내부 DAC 상태 출력 함수 (1초마다 호출)
 void printInternalDACValues() {
-  Serial.print("Internal DAC Values: ");
+  Console.print("Internal DAC Values: ");
   for (int i = 0; i < 2; i++) {
     float targetValue = ioBoard.dac[i];
     float currentValue = ioBoardBackup.dac[i];
@@ -1249,20 +1257,20 @@ void printInternalDACValues() {
     int dacValue = (int)((currentValue / maxValue) * (DAC_RESOLUTION - 1));
     float voltage = (dacValue * DAC_REFERENCE_VOLTAGE) / DAC_RESOLUTION;
     
-    // Serial.printf("CH%d: T=%.0f->C=%.0f(%d,%.3fV) ", i, targetValue, currentValue, dacValue, voltage);
+    // Console.printf("CH%d: T=%.0f->C=%.0f(%d,%.3fV) ", i, targetValue, currentValue, dacValue, voltage);
   }
-  // Serial.println();
+  // Console.println();
 }
 
 // DAC7678 상태 출력 함수 (1초마다 호출)
 void printDAC7678Values() {
-  Serial.print("DAC7678 Values: ");
+  Console.print("DAC7678 Values: ");
   for (int i = 0; i < 8; i++) {
     float targetVoltage = ioBoard.dac7678_target[i] / 100.0;  // 0~500 -> 0~5V
     float currentVoltage = ioBoard.dac7678_current[i] / 100.0;  // 0~500 -> 0~5V
-    Serial.printf("CH%d: T=%.2fV C=%.2fV ", i, targetVoltage, currentVoltage);
+    Console.printf("CH%d: T=%.2fV C=%.2fV ", i, targetVoltage, currentVoltage);
   }
-  Serial.println();
+  Console.println();
 }
 
 
@@ -1273,44 +1281,44 @@ public:
 UARTService uartService;
 void UARTService::init() {
   // Serial1.begin(9600, SERIAL_8N1, 14, 15);     // example pins (TX: GPIO2, RX: GPIO14), (TX: GPIO15, RX: GPIO14)
-  Serial.begin(115200, SERIAL_8N1, 3, 1);  // RX=16, TX=17 (UART2)
-  Serial.println("UART Service initialized.");
+  Serial.begin(kSerialBaud, SERIAL_8N1, 3, 1);  // UART0 (USB)
+  Console.println("UART Service initialized.");
 }
 void printConfig() {
   WiFiConfig& cfg = configManager.getConfig();
-  Serial.println("==== Current Config ====");
-  Serial.printf("SSID: %s\n", cfg.ssid);
-  Serial.printf("MQTT Server: %s:%d\n", cfg.mqttServer, cfg.mqttPort);
-  Serial.printf("MQTT ID (Username): %s\n", cfg.mqttId);
-  Serial.printf("MQTT user passwd: %s\n", cfg.mqttPass); 
-  Serial.printf("MQTT Client ID: %s\n", cfg.mqttClientId);
-  Serial.printf("Log Subscribe Topic: %s\n", cfg.mqttSubTopic);
-  Serial.printf("Cmd Subscribe Topic: %s\n", cfg.mqttCMDTopic);
-  Serial.printf("Status Publish Topic: %s\n", cfg.mqttPubTopic);
-  Serial.printf("MQTT Mode: %c\n", cfg.mqttlogMode);
-  Serial.printf("MQTT Log Enabled: %s\n", g_mqttLogEnabled ? "YES" : "NO");
-  Serial.printf("Device No: %d\n", cfg.mqttlogNumber);
-  Serial.printf("Boot Count: %lu\n", cfg.bootCount);
-  Serial.printf("Version: %s\n", cfg.version);
+  Console.println("==== Current Config ====");
+  Console.printf("SSID: %s\n", cfg.ssid);
+  Console.printf("MQTT Server: %s:%d\n", cfg.mqttServer, cfg.mqttPort);
+  Console.printf("MQTT ID (Username): %s\n", cfg.mqttId);
+  Console.printf("MQTT user passwd: %s\n", cfg.mqttPass); 
+  Console.printf("MQTT Client ID: %s\n", cfg.mqttClientId);
+  Console.printf("Log Subscribe Topic: %s\n", cfg.mqttSubTopic);
+  Console.printf("Cmd Subscribe Topic: %s\n", cfg.mqttCMDTopic);
+  Console.printf("Status Publish Topic: %s\n", cfg.mqttPubTopic);
+  Console.printf("MQTT Mode: %c\n", cfg.mqttlogMode);
+  Console.printf("MQTT Log Enabled: %s\n", g_mqttLogEnabled ? "YES" : "NO");
+  Console.printf("Device No: %d\n", cfg.mqttlogNumber);
+  Console.printf("Boot Count: %lu\n", cfg.bootCount);
+  Console.printf("Version: %s\n", cfg.version);
   // GPIO 모드 설정 출력
-  Serial.println("--- GPIO Modes ---");
+  Console.println("--- GPIO Modes ---");
   for (int i = 0; i < 2; i++) {
-    Serial.printf("GPI%d (GPIO%d): %s\n", i, GPIO_IN_PINS[i], 
+    Console.printf("GPI%d (GPIO%d): %s\n", i, GPIO_IN_PINS[i], 
                   cfg.gpi_mode[i] == GPI_FREQ ? "FREQ" : "GPI");
   }
   for (int i = 0; i < 2; i++) {
-    Serial.printf("GPO%d (GPIO%d): %s\n", i, GPIO_OUT_PINS[i], 
+    Console.printf("GPO%d (GPIO%d): %s\n", i, GPIO_OUT_PINS[i], 
                   cfg.gpo_mode[i] == GPO_PWM ? "PWM" : "GPO");
   }
-  Serial.printf("Operation Mode: %u\n", configManager.getOperationMode());
-  Serial.printf("Pellet Feed Duration: %u sec\n", configManager.getPelletFeedDurationSec());
+  Console.printf("Operation Mode: %u\n", configManager.getOperationMode());
+  Console.printf("Pellet Feed Duration: %u sec\n", configManager.getPelletFeedDurationSec());
   for (uint8_t mode = 0; mode < configManager.getRecipeCount(); mode++) {
-    Serial.printf("TEMP LIMIT MODE %d: low=%.2f high=%.2f\n",
+    Console.printf("TEMP LIMIT MODE %d: low=%.2f high=%.2f\n",
                   mode,
                   configManager.getTempLimitLow(mode),
                   configManager.getTempLimitHigh(mode));
   }
-  Serial.println("========================");
+  Console.println("========================");
 }
 
 void applyOperationModeTemperatureLimits() {
@@ -1322,17 +1330,17 @@ void applyOperationModeTemperatureLimits() {
     batagota.setTemperatureLimits((Batagota::InternalADCChannel)ch, low, high);
   }
 
-  Serial.printf("[TEMP LIMIT] Applied mode=%u low=%.2f high=%.2f\n", mode, low, high);
+  Console.printf("[TEMP LIMIT] Applied mode=%u low=%.2f high=%.2f\n", mode, low, high);
 }
 
 void printTemperatureLimitBootInfo() {
   uint8_t mode = configManager.getOperationMode();
   const RecipeStageProfile& recipe = configManager.getActiveRecipeProfile();
-  Serial.println("[BOOT] Temperature limit configuration from Flash");
-  Serial.printf("[BOOT] Current OP_MODE: %u\n", mode);
-  Serial.printf("[BOOT] Recipe Count: %u\n", configManager.getRecipeCount());
-  Serial.printf("[BOOT] Active Recipe FuelType: %u\n", recipe.fuel_type);
-  Serial.printf("[BOOT] Ignition: smoke=%u t1=%u t2=%u reignite_t1=%u reignite_t2=%u pump_on=%u pump_off=%u\n",
+  Console.println("[BOOT] Temperature limit configuration from Flash");
+  Console.printf("[BOOT] Current OP_MODE: %u\n", mode);
+  Console.printf("[BOOT] Recipe Count: %u\n", configManager.getRecipeCount());
+  Console.printf("[BOOT] Active Recipe FuelType: %u\n", recipe.fuel_type);
+  Console.printf("[BOOT] Ignition: smoke=%u t1=%u t2=%u reignite_t1=%u reignite_t2=%u pump_on=%u pump_off=%u\n",
                 recipe.ignition.smoke_enable,
                 recipe.ignition.ignite_t1,
                 recipe.ignition.ignite_t2,
@@ -1340,9 +1348,9 @@ void printTemperatureLimitBootInfo() {
                 recipe.ignition.reignite_t2,
                 recipe.ignition.pump_on_sec,
                 recipe.ignition.pump_off_sec);
-  Serial.printf("[BOOT] Pellet Feed Duration: %u sec\n", configManager.getPelletFeedDurationSec());
+  Console.printf("[BOOT] Pellet Feed Duration: %u sec\n", configManager.getPelletFeedDurationSec());
   for (uint8_t m = 0; m < configManager.getRecipeCount(); m++) {
-    Serial.printf("[BOOT] MODE %d LIMIT: low=%.2f high=%.2f\n",
+    Console.printf("[BOOT] MODE %d LIMIT: low=%.2f high=%.2f\n",
                   m,
                   configManager.getTempLimitLow(m),
                   configManager.getTempLimitHigh(m));
@@ -1370,7 +1378,7 @@ void parseIOBoardStatus(const String& msg) {
   int start = msg.indexOf('[');
   int end = msg.lastIndexOf(']');
   if (start == -1 || end == -1 || end <= start) {
-    Serial.println("Invalid message format");
+    Console.println("Invalid message format");
     return;
   }
 
@@ -1379,8 +1387,8 @@ void parseIOBoardStatus(const String& msg) {
   int sectionCount = splitString(content, ',', sections, 7);
 
   if (sectionCount != 7) {
-    Serial.print("Section count mismatch: ");
-    Serial.println(sectionCount);
+    Console.print("Section count mismatch: ");
+    Console.println(sectionCount);
     return;
   }
 
@@ -1396,7 +1404,7 @@ void parseIOBoardStatus(const String& msg) {
   {
     String tokens[16];
     int count = splitString(sections[1], ' ', tokens, 16);
-    if (count != 16) { Serial.println("ADC parse error"); return; }
+    if (count != 16) { Console.println("ADC parse error"); return; }
     for (int i = 0; i < 8 && i < count; i++) {
       ioBoardBackup.ads1015_adc[i] = tokens[i].toFloat();
     }
@@ -1406,7 +1414,7 @@ void parseIOBoardStatus(const String& msg) {
   {
     String tokens[20];
     int count = splitString(sections[2], ' ', tokens, 20);
-    if (count != 20) { Serial.println("Temperature parse error"); return; }
+    if (count != 20) { Console.println("Temperature parse error"); return; }
     for (int i = 0; i < 8 && i < count; i++) {
       ioBoardBackup.temperature[i] = tokens[i].toFloat();
     }
@@ -1416,7 +1424,7 @@ void parseIOBoardStatus(const String& msg) {
   {
     String tokens[16];
     int count = splitString(sections[3], ' ', tokens, 16);
-    if (count != 16) { Serial.println("DAC parse error"); return; }
+    if (count != 16) { Console.println("DAC parse error"); return; }
     for (int i = 0; i < 16; i++) {
       ioBoardBackup.dac[i] = tokens[i].toFloat();
     }
@@ -1426,7 +1434,7 @@ void parseIOBoardStatus(const String& msg) {
   {
     String tokens[2];
     int count = splitString(sections[4], ' ', tokens, 2);
-    if (count != 2) { Serial.println("Freq parse error"); return; }
+    if (count != 2) { Console.println("Freq parse error"); return; }
     for (int i = 0; i < 2; i++) {
       ioBoardBackup.freq[i] = tokens[i].toFloat();
     }
@@ -1448,7 +1456,7 @@ void parseIOBoardStatus(const String& msg) {
     }
   }
 
-  Serial.println("IOBoard status parsed successfully");
+  Console.println("IOBoard status parsed successfully");
 }
 
 
@@ -1498,19 +1506,19 @@ float getThermocoupleAverage(int channel) {
 void printThermocoupleBuffer(int channel) {
   if (channel < 0 || channel >= 4) return;
   
-  Serial.printf("TC CH%d Buffer: [", channel);
+  Console.printf("TC CH%d Buffer: [", channel);
   int count = ioBoard.TC_buffer_full[channel] ? 5 : ioBoard.TC_buffer_index[channel];
   for (int i = 0; i < count; i++) {
-    Serial.printf("%.2f", ioBoard.TC_buffer[channel][i]);
-    if (i < count - 1) Serial.print(", ");
+    Console.printf("%.2f", ioBoard.TC_buffer[channel][i]);
+    if (i < count - 1) Console.print(", ");
   }
-  Serial.printf("] Avg: %.2f°C\n", ioBoard.TC_average[channel]);
+  Console.printf("] Avg: %.2f°C\n", ioBoard.TC_average[channel]);
 }
 
 // MUX 핀 상태 확인 함수
 void testMuxPins(void)
 {
-  Serial.println("=== MUX Pin Test ===");
+  Console.println("=== MUX Pin Test ===");
   for (int ch = 0; ch < 4; ch++) {
     selectThermoChannel(ch);
     
@@ -1518,7 +1526,7 @@ void testMuxPins(void)
     int sel0_state = digitalRead(PIN_MUX_SEL0);
     int sel1_state = digitalRead(PIN_MUX_SEL1);
     
-    Serial.printf("CH%d: Expected(SEL0=%d,SEL1=%d) Actual(SEL0=%d,SEL1=%d)\n", 
+    Console.printf("CH%d: Expected(SEL0=%d,SEL1=%d) Actual(SEL0=%d,SEL1=%d)\n", 
                   ch, 
                   ch & 0x01, 
                   (ch >> 1) & 0x01,
@@ -1527,13 +1535,13 @@ void testMuxPins(void)
     
     delay(500); // 0.5초 지연으로 변화 확인
   }
-  Serial.println("==================");
+  Console.println("==================");
 }
-void initThermoCoupleSystem() {
+bool initThermoCoupleSystem() {
   // 사용자 정의 SPI 핀 설정
   // SPI.begin(SCK, MISO, MOSI, SS)
   SPI.begin(14, 13, 15, 5); // SCK=14, MISO=13, MOSI=15, CS=5
-  Serial.println("SPI initialized with custom pins: SCK=14, MISO=13, MOSI=15, CS=5");
+  Console.println("SPI initialized with custom pins: SCK=14, MISO=13, MOSI=15, CS=5");
   
   // SPI 속도 설정 (1MHz로 안정적 통신)
   SPI.setClockDivider(SPI_CLOCK_DIV16); // 16MHz / 16 = 1MHz
@@ -1541,23 +1549,18 @@ void initThermoCoupleSystem() {
   // MAX31856 초기화 전 지연
   delay(100);
 
-  // MAX31856 초기화
-  if (!max31856.begin()) {
-    Serial.println("Could not initialize MAX31856. Check wiring!");
-    Serial.println("SPI Connections:");
-    Serial.println("- SCK: GPIO14");
-    Serial.println("- MISO: GPIO13");
-    Serial.println("- MOSI: GPIO15");
-    Serial.println("- CS: GPIO5");
-    Serial.println("- VIN: 3.3V");
-    Serial.println("- GND: GND");
-    while (1) delay(10);
+  // MAX31856 초기화 + 응답 확인 (SPI는 ACK가 없으므로 설정한 TC 타입을 다시 읽어 확인).
+  // 응답이 없으면 멈추지 않고 false를 돌려준다 (HwMode가 FAULT/NOHW로 처리).
+  bool ok = max31856.begin();
+  if (ok) {
+    max31856.setThermocoupleType(MAX31856_TCTYPE_K);
+    ok = max31856.getThermocoupleType() == MAX31856_TCTYPE_K;
   }
-  
-  Serial.println("MAX31856 initialized successfully!");
-  
-  // MAX31856 설정 (Type K Thermocouple)
-  max31856.setThermocoupleType(MAX31856_TCTYPE_K);
+  if (!ok) {
+    Console.println("[HW] MAX31856 not responding (SPI SCK=14 MISO=13 MOSI=15 CS=5)");
+    return false;
+  }
+  Console.println("MAX31856 initialized successfully!");
   max31856.setConversionMode(MAX31856_CONTINUOUS);
   
   // 설정 안정화 시간
@@ -1573,41 +1576,42 @@ void initThermoCoupleSystem() {
   // 초기 MUX 채널 선택 (0)
   selectThermoChannel(0);
   
-  Serial.println("Thermocouple system initialization complete!");
+  Console.println("Thermocouple system initialization complete!");
+  return true;
 }
 
 // MAX31856 레지스터 상태 확인 함수
 void verifyMAX31856Configuration() {
-  Serial.println("=== MAX31856 Register Verification ===");
+  Console.println("=== MAX31856 Register Verification ===");
   
   // Fault Status 확인 (public 함수 사용)
   uint8_t fault = max31856.readFault();
-  Serial.printf("Fault Status: 0x%02X\n", fault);
+  Console.printf("Fault Status: 0x%02X\n", fault);
   if (fault != 0) {
-    Serial.println("  Fault detected:");
-    if (fault & MAX31856_FAULT_CJHIGH) Serial.println("    - Cold Junction High Fault");
-    if (fault & MAX31856_FAULT_CJLOW) Serial.println("    - Cold Junction Low Fault");
-    if (fault & MAX31856_FAULT_TCHIGH) Serial.println("    - Thermocouple High Fault");
-    if (fault & MAX31856_FAULT_TCLOW) Serial.println("    - Thermocouple Low Fault");
-    if (fault & MAX31856_FAULT_OVUV) Serial.println("    - Overvoltage/Undervoltage Fault");
-    if (fault & MAX31856_FAULT_OPEN) Serial.println("    - Thermocouple Open Circuit Fault");
+    Console.println("  Fault detected:");
+    if (fault & MAX31856_FAULT_CJHIGH) Console.println("    - Cold Junction High Fault");
+    if (fault & MAX31856_FAULT_CJLOW) Console.println("    - Cold Junction Low Fault");
+    if (fault & MAX31856_FAULT_TCHIGH) Console.println("    - Thermocouple High Fault");
+    if (fault & MAX31856_FAULT_TCLOW) Console.println("    - Thermocouple Low Fault");
+    if (fault & MAX31856_FAULT_OVUV) Console.println("    - Overvoltage/Undervoltage Fault");
+    if (fault & MAX31856_FAULT_OPEN) Console.println("    - Thermocouple Open Circuit Fault");
   } else {
-    Serial.println("  No faults detected");
+    Console.println("  No faults detected");
   }
   
   // Cold Junction Temperature 읽기
   float coldJunctionTemp = max31856.readCJTemperature();
-  Serial.printf("Cold Junction Temperature: %.2f°C\n", coldJunctionTemp);
+  Console.printf("Cold Junction Temperature: %.2f°C\n", coldJunctionTemp);
   
   // 첫 번째 온도 읽기 테스트
-  Serial.println("Testing initial temperature reading...");
+  Console.println("Testing initial temperature reading...");
   for (int i = 0; i < 3; i++) {
     float temp = max31856.readThermocoupleTemperature();
-    Serial.printf("  Test read %d: %.2f°C\n", i+1, temp);
+    Console.printf("  Test read %d: %.2f°C\n", i+1, temp);
     delay(100);
   }
   
-  Serial.println("=====================================");
+  Console.println("=====================================");
 }
 
 // DG409 채널 선택 함수
@@ -1617,7 +1621,7 @@ void selectThermoChannel(uint8_t channel) {
   digitalWrite(PIN_MUX_SEL1, (channel >> 1) & 0x01);
   
   // MUX switching 디버그 출력
-  // Serial.printf("MUX Switch: CH%d (SEL0=%d, SEL1=%d)\n", 
+  // Console.printf("MUX Switch: CH%d (SEL0=%d, SEL1=%d)\n", 
   //               channel, 
   //               channel & 0x01, 
   //               (channel >> 1) & 0x01);
@@ -1628,10 +1632,10 @@ void selectThermoChannel(uint8_t channel) {
 
 // MAX31856 수동 테스트 함수
 void testMAX31856Manual() {
-  Serial.println("=== Manual MAX31856 Test ===");
+  Console.println("=== Manual MAX31856 Test ===");
   
   for (int ch = 0; ch < 4; ch++) {
-    Serial.printf("Testing Channel %d:\n", ch);
+    Console.printf("Testing Channel %d:\n", ch);
     selectThermoChannel(ch);
     
     // 채널 변경 후 더 긴 안정화 시간
@@ -1643,13 +1647,13 @@ void testMAX31856Manual() {
       float coldJunc = max31856.readCJTemperature();
       uint8_t fault = max31856.readFault();
       
-      Serial.printf("  Read %d: TC=%.2f°C, CJ=%.2f°C, Fault=0x%02X\n", 
+      Console.printf("  Read %d: TC=%.2f°C, CJ=%.2f°C, Fault=0x%02X\n", 
                     i+1, temp, coldJunc, fault);
       delay(100);
     }
-    Serial.println();
+    Console.println();
   }
-  Serial.println("============================");
+  Console.println("============================");
 }
 
 // MAX31856 Value Save
@@ -1670,14 +1674,14 @@ void Get_MAX31856_Data(void)  // 100mSec loop scan
         currentTime - lastFaultPrintTime[ioBoard.tcloopcnt] >= 30000) { // 30초 = 30000ms
       lastFaultPrintTime[ioBoard.tcloopcnt] = currentTime;
       
-      Serial.printf("TC CH%d: FAULT (0x%02X) - ", ioBoard.tcloopcnt, fault);
-      if (fault & MAX31856_FAULT_OPEN) Serial.print("OPEN_CIRCUIT ");
-      if (fault & MAX31856_FAULT_OVUV) Serial.print("OVERVOLTAGE ");
-      if (fault & MAX31856_FAULT_TCLOW) Serial.print("TC_LOW ");
-      if (fault & MAX31856_FAULT_TCHIGH) Serial.print("TC_HIGH ");
-      if (fault & MAX31856_FAULT_CJLOW) Serial.print("CJ_LOW ");
-      if (fault & MAX31856_FAULT_CJHIGH) Serial.print("CJ_HIGH ");
-      Serial.println();
+      Console.printf("TC CH%d: FAULT (0x%02X) - ", ioBoard.tcloopcnt, fault);
+      if (fault & MAX31856_FAULT_OPEN) Console.print("OPEN_CIRCUIT ");
+      if (fault & MAX31856_FAULT_OVUV) Console.print("OVERVOLTAGE ");
+      if (fault & MAX31856_FAULT_TCLOW) Console.print("TC_LOW ");
+      if (fault & MAX31856_FAULT_TCHIGH) Console.print("TC_HIGH ");
+      if (fault & MAX31856_FAULT_CJLOW) Console.print("CJ_LOW ");
+      if (fault & MAX31856_FAULT_CJHIGH) Console.print("CJ_HIGH ");
+      Console.println();
     }
     
     // 에러가 있어도 온도값은 버퍼에 저장 (디버깅 목적)
@@ -1685,7 +1689,7 @@ void Get_MAX31856_Data(void)  // 100mSec loop scan
   } else {
     // 정상적인 온도값을 버퍼에 저장하고 평균 계산
     addThermocoupleToBuffer(ioBoard.tcloopcnt, temperature);
-    // Serial.printf("TC CH%d: %.2f°C (OK)\n", ioBoard.tcloopcnt, temperature);
+    // Console.printf("TC CH%d: %.2f°C (OK)\n", ioBoard.tcloopcnt, temperature);
   }
 
   // 다음 채널로 이동
@@ -1718,11 +1722,11 @@ void FET_Test_Loop(void)
   // 현재 채널만 ON
   ioBoard.fet[current_channel] = 1;
   
-  // Serial.printf("FET Test Loop - Channel %d ON: ", current_channel);
+  // Console.printf("FET Test Loop - Channel %d ON: ", current_channel);
   // for (int i = 0; i < 8; i++) {
-  //   Serial.printf("FET%d=%d ", i, ioBoard.fet[i]);
+  //   Console.printf("FET%d=%d ", i, ioBoard.fet[i]);
   // }
-  // Serial.println();
+  // Console.println();
   
   // 다음 채널로 이동 (0~7 순환)
   current_channel++;
@@ -1802,11 +1806,11 @@ void Internal_DAC_Test_Loop(void)
   }
   
   // 현재 상태 출력
-  // Serial.printf("Internal DAC Test Loop (Cycle %d): ", test_cycle);
+  // Console.printf("Internal DAC Test Loop (Cycle %d): ", test_cycle);
   // for (int ch = 0; ch < 2; ch++) {
-    // Serial.printf("CH%d=%.1fV(RAW:%.0f) ", ch, internal_dac_voltage[ch], ioBoard.dac[ch]);
+    // Console.printf("CH%d=%.1fV(RAW:%.0f) ", ch, internal_dac_voltage[ch], ioBoard.dac[ch]);
   // }
-  // Serial.println();
+  // Console.println();
   
   test_cycle++;
 }
@@ -1845,7 +1849,7 @@ void print_current_time() {
   struct tm timeinfo;
   if (getLocalTime(&timeinfo)) {
     strftime(timeStr, sizeof(timeStr), "%Y-%m-%d %H:%M:%S", &timeinfo);
-    Serial.printf("time: %s --", timeStr);
+    Console.printf("time: %s --", timeStr);
   }
 }
 
@@ -1986,18 +1990,19 @@ static bool applyRecipeJsonByStage(uint8_t recipeNo, uint8_t stageNo, JsonObject
   return ok;
 }
 
-void handleUartReceive() {
-  while (Serial.available()) {
-    char c = Serial.read();
-    uartBuffer += c;
-    lastUartTime = millis();  // 수신이 일어나면 시간 갱신
-    // Accept both LF and CR as command terminator.
-    if (c == '\n' || c == '\r') {
+// One command line (ba+... or {"v":1,...}) from Serial or from MQTT Console/In.
+// Replies are printed to Console, which follows the link the line came from.
+static void processCommandLine(String uartBuffer) {
       uartBuffer.trim(); // 개행 제거
       // CRLF 조합에서 두 번째 종단문자로 인해 빈 라인이 들어올 수 있으므로 무시
       if (uartBuffer.length() == 0) {
         uartBuffer = "";
-        continue;
+        return;
+      }
+      // '{'로 시작하면 JSON 프로토콜 (hello / stream / cfg.* ...)
+      if (uartBuffer.startsWith("{")) {
+        SerialProto::handleLine(uartBuffer);
+        return;
       }
       String lowerCmd = uartBuffer;
       lowerCmd.toLowerCase();
@@ -2029,25 +2034,25 @@ void handleUartReceive() {
       if (commandType == "recipe") {
         if (argPart.length() == 0) {
           uartBuffer = "";
-          continue;
+          return;
         }
 
         StaticJsonDocument<1024> doc;
         DeserializationError err = deserializeJson(doc, argPart);
         if (err) {
           uartBuffer = "";
-          continue;
+          return;
         }
 
         int recipeNo = doc["recipe_no"] | -1;
         int stageNo = doc["stage_no"] | -1;
         if (recipeNo < 0 || recipeNo >= configManager.getRecipeCount()) {
           uartBuffer = "";
-          continue;
+          return;
         }
         if (stageNo < 0 || stageNo > 3) {
           uartBuffer = "";
-          continue;
+          return;
         }
 
         JsonObject payloadObj;
@@ -2059,12 +2064,12 @@ void handleUartReceive() {
 
         if (payloadObj.isNull()) {
           uartBuffer = "";
-          continue;
+          return;
         }
 
         if (!applyRecipeJsonByStage((uint8_t)recipeNo, (uint8_t)stageNo, payloadObj)) {
           uartBuffer = "";
-          continue;
+          return;
         }
 
         if ((uint8_t)recipeNo == configManager.getOperationMode()) {
@@ -2183,7 +2188,7 @@ void handleUartReceive() {
                 }
 
                 if ((cfg >> arg2) & 0x01) {
-                  Serial.printf("[HW SEL IO SET] WARN: P%d is INPUT (cfg bit=1)\n", arg2);
+                  Console.printf("[HW SEL IO SET] WARN: P%d is INPUT (cfg bit=1)\n", arg2);
                 }
 
                 if (arg3 == 1) {
@@ -2197,7 +2202,7 @@ void handleUartReceive() {
                 }
 
                 if ((cfg & 0x0F) != 0x00) {
-                  Serial.printf("[HW SEL IO SET] WARN: P0~P3 not all OUTPUT (cfg=0x%02X)\n", cfg);
+                  Console.printf("[HW SEL IO SET] WARN: P0~P3 not all OUTPUT (cfg=0x%02X)\n", cfg);
                 }
 
                 out = (out & 0xF0) | (arg3 & 0x0F);
@@ -2206,7 +2211,7 @@ void handleUartReceive() {
               }
 
               ioEx_IO.writePort(out);
-              Serial.printf("[HW SEL IO SET] cfg=0x%02X out=0x%02X\n", cfg, out);
+              Console.printf("[HW SEL IO SET] cfg=0x%02X out=0x%02X\n", cfg, out);
               break;
             }
             case 20: {
@@ -2272,100 +2277,100 @@ void handleUartReceive() {
         if (parsed >= 1) {
           switch (arg1) {
             case 0:
-              Serial.printf("[DEBUG JSON] status=%s\n", batagota.isDebugJsonPrintEnabled() ? "ENABLED" : "DISABLED");
-              Serial.printf("[STATE UART LOG] status=%s\n", batagota.isStateUartLogEnabled() ? "ENABLED" : "DISABLED");
-              Serial.printf("[MQTT CFG] status=%s\n", g_mqttLogEnabled ? "ENABLED" : "DISABLED");
-              Serial.printf("[CAN CFG] status=%s\n", g_canCommEnabled ? "ENABLED" : "DISABLED");
+              Console.printf("[DEBUG JSON] status=%s\n", batagota.isDebugJsonPrintEnabled() ? "ENABLED" : "DISABLED");
+              Console.printf("[STATE UART LOG] status=%s\n", batagota.isStateUartLogEnabled() ? "ENABLED" : "DISABLED");
+              Console.printf("[MQTT CFG] status=%s\n", g_mqttLogEnabled ? "ENABLED" : "DISABLED");
+              Console.printf("[CAN CFG] status=%s\n", g_canCommEnabled ? "ENABLED" : "DISABLED");
               break;
             case 1:
-              Serial.printf("[DEBUG JSON] status=%s\n", batagota.isDebugJsonPrintEnabled() ? "ENABLED" : "DISABLED");
+              Console.printf("[DEBUG JSON] status=%s\n", batagota.isDebugJsonPrintEnabled() ? "ENABLED" : "DISABLED");
               break;
             case 2: {
               uint8_t rawPort = Get_IO21_Raw_Port_Status();
               int liveBoardId = rawPort & 0x0F;
-              Serial.printf("[HW BD ID] raw=0x%02X live=%d cached=%d\n", rawPort, liveBoardId, rSys.hw_bd_id_num);
+              Console.printf("[HW BD ID] raw=0x%02X live=%d cached=%d\n", rawPort, liveBoardId, rSys.hw_bd_id_num);
               break;
             }
             case 16: {
               uint8_t cfg = Get_IO21_Config_Status();
               uint8_t out = Get_IO21_Output_Port_Status();
               uint8_t in = Get_IO21_Raw_Port_Status();
-              Serial.printf("[HW SEL IO] cfg=0x%02X out=0x%02X in=0x%02X\n", cfg, out, in);
-              Serial.printf("[HW SEL IO P0~P3] cfg=%d%d%d%d out=%d%d%d%d in=%d%d%d%d\n",
+              Console.printf("[HW SEL IO] cfg=0x%02X out=0x%02X in=0x%02X\n", cfg, out, in);
+              Console.printf("[HW SEL IO P0~P3] cfg=%d%d%d%d out=%d%d%d%d in=%d%d%d%d\n",
                             (cfg >> 3) & 0x01, (cfg >> 2) & 0x01, (cfg >> 1) & 0x01, cfg & 0x01,
                             (out >> 3) & 0x01, (out >> 2) & 0x01, (out >> 1) & 0x01, out & 0x01,
                             (in >> 3) & 0x01, (in >> 2) & 0x01, (in >> 1) & 0x01, in & 0x01);
               break;
             }
             case 5:
-              Serial.printf("[MQTT CFG] status=%s\n", g_mqttLogEnabled ? "ENABLED" : "DISABLED");
+              Console.printf("[MQTT CFG] status=%s\n", g_mqttLogEnabled ? "ENABLED" : "DISABLED");
               break;
             case 6:
-              Serial.printf("[CAN CFG] status=%s\n", g_canCommEnabled ? "ENABLED" : "DISABLED");
+              Console.printf("[CAN CFG] status=%s\n", g_canCommEnabled ? "ENABLED" : "DISABLED");
               break;
             case 7: {
-              Serial.print("[RELAY] ");
+              Console.print("[RELAY] ");
               for (int i = 0; i < 8; i++) {
-                Serial.printf("CH%d=%d ", i, relayStatus[i]);
+                Console.printf("CH%d=%d ", i, relayStatus[i]);
               }
-              Serial.println();
+              Console.println();
               break;
             }
             case 8:
-              Serial.print("[GPO] ");
+              Console.print("[GPO] ");
               for (int i = 0; i < 2; i++) {
-                Serial.printf("CH%d=%d ", i, ioBoard.gpo[i]);
+                Console.printf("CH%d=%d ", i, ioBoard.gpo[i]);
               }
-              Serial.println();
-              Serial.print("[GPI] ");
+              Console.println();
+              Console.print("[GPI] ");
               for (int i = 0; i < 2; i++) {
-                Serial.printf("CH%d=%d ", i, ioBoard.gpi[i]);
+                Console.printf("CH%d=%d ", i, ioBoard.gpi[i]);
               }
-              Serial.println();
+              Console.println();
               break;
             case 9:
-              Serial.print("[FET] ");
+              Console.print("[FET] ");
               for (int i = 0; i < 8; i++) {
-                Serial.printf("CH%d=%d ", i, ioBoard.fet[i]);
+                Console.printf("CH%d=%d ", i, ioBoard.fet[i]);
               }
-              Serial.println();
+              Console.println();
               break;
             case 10:
-              Serial.print("[INT_DAC] ");
+              Console.print("[INT_DAC] ");
               for (int i = 0; i < 2; i++) {
-                Serial.printf("CH%d=%d ", i, (int)ioBoard.dac[i]);
+                Console.printf("CH%d=%d ", i, (int)ioBoard.dac[i]);
               }
-              Serial.println();
-              Serial.print("[EXT_DAC] ");
+              Console.println();
+              Console.print("[EXT_DAC] ");
               for (int i = 0; i < 8; i++) {
                 int raw12 = map(ioBoard.dac7678_target[i], 0, 500, 0, 4095);
-                Serial.printf("CH%d=%d ", i, raw12);
+                Console.printf("CH%d=%d ", i, raw12);
               }
-              Serial.println();
+              Console.println();
               break;
             case 12:
-              Serial.print("[ADC 8CH] ");
+              Console.print("[ADC 8CH] ");
               for (int i = 0; i < 8; i++) {
-                Serial.printf("CH%d=%.3fV ", i, ioBoard.ads1015_adc[i]);
+                Console.printf("CH%d=%.3fV ", i, ioBoard.ads1015_adc[i]);
               }
-              Serial.println();
+              Console.println();
               break;
             case 13:
-              Serial.print("[TEMP 6CH] ");
+              Console.print("[TEMP 6CH] ");
               for (int i = 0; i < 6; i++) {
-                Serial.printf("CH%d=%.2fC ", i, ioBoard.temperature[i]);
+                Console.printf("CH%d=%.2fC ", i, ioBoard.temperature[i]);
               }
-              Serial.println();
+              Console.println();
               break;
             case 14:
-              Serial.print("[TC] ");
+              Console.print("[TC] ");
               for (int i = 0; i < 4; i++) {
-                Serial.printf("CH%d=%.2fC ", i, ioBoard.TC_average[i]);
+                Console.printf("CH%d=%.2fC ", i, ioBoard.TC_average[i]);
               }
-              Serial.println();
+              Console.println();
               break;
             case 15:
-              Serial.printf("[STATE UART LOG] status=%s\n", batagota.isStateUartLogEnabled() ? "ENABLED" : "DISABLED");
+              Console.printf("[STATE UART LOG] status=%s\n", batagota.isStateUartLogEnabled() ? "ENABLED" : "DISABLED");
               break;
             case 20: {
               uint8_t recipeIndex = configManager.getOperationMode();
@@ -2373,8 +2378,8 @@ void handleUartReceive() {
                 recipeIndex = (uint8_t)arg2;
               }
               const RecipeStageProfile& recipe = configManager.getRecipeProfile(recipeIndex);
-              Serial.printf("[RECIPE] index=%u fuel_type=%u\n", recipeIndex, recipe.fuel_type);
-              Serial.printf("[RECIPE][IGN] smoke=%u ignite_t1=%u ignite_t2=%u pump_cond=%u pump_power=%u reignite_t1=%u reignite_t2=%u pump_on=%u pump_off=%u\n",
+              Console.printf("[RECIPE] index=%u fuel_type=%u\n", recipeIndex, recipe.fuel_type);
+              Console.printf("[RECIPE][IGN] smoke=%u ignite_t1=%u ignite_t2=%u pump_cond=%u pump_power=%u reignite_t1=%u reignite_t2=%u pump_on=%u pump_off=%u\n",
                             recipe.ignition.smoke_enable,
                             recipe.ignition.ignite_t1,
                             recipe.ignition.ignite_t2,
@@ -2384,7 +2389,7 @@ void handleUartReceive() {
                             recipe.ignition.reignite_t2,
                             recipe.ignition.pump_on_sec,
                             recipe.ignition.pump_off_sec);
-              Serial.printf("[RECIPE][COOK] min=%u max=%u err_pct=%u cook_min=%u heater_on=%u heater_off=%u fan_on=%u fan_off=%u spray_t=%u spray_p=%u\n",
+              Console.printf("[RECIPE][COOK] min=%u max=%u err_pct=%u cook_min=%u heater_on=%u heater_off=%u fan_on=%u fan_off=%u spray_t=%u spray_p=%u\n",
                             recipe.cooking.oven_min,
                             recipe.cooking.oven_max,
                             recipe.cooking.oven_error_pct,
@@ -2395,14 +2400,14 @@ void handleUartReceive() {
                             recipe.cooking.fan_off_sec,
                             recipe.cooking.spray_time_sec,
                             recipe.cooking.spray_power);
-              Serial.printf("[RECIPE][DRY] min=%u max=%u err_pct=%u dry_min=%u heater_on=%u heater_off=%u\n",
+              Console.printf("[RECIPE][DRY] min=%u max=%u err_pct=%u dry_min=%u heater_on=%u heater_off=%u\n",
                             recipe.drying.oven_min,
                             recipe.drying.oven_max,
                             recipe.drying.oven_error_pct,
                             recipe.drying.dry_minutes,
                             recipe.drying.heater_on_sec,
                             recipe.drying.heater_off_sec);
-              Serial.printf("[RECIPE][HOLD] min=%u max=%u err_pct=%u hold_min=%u heater_on=%u heater_off=%u\n",
+              Console.printf("[RECIPE][HOLD] min=%u max=%u err_pct=%u hold_min=%u heater_on=%u heater_off=%u\n",
                             recipe.holding.oven_min,
                             recipe.holding.oven_max,
                             recipe.holding.oven_error_pct,
@@ -2456,10 +2461,42 @@ void handleUartReceive() {
         }
       } else {
         // 그 외 ba+ 명령은 기존 batagota 명령 파서로 전달
-        if (!batagota.handleUartCommandLine(uartBuffer.c_str())) {
+        if (hwRunAllowed(uartBuffer.c_str()) && !batagota.handleUartCommandLine(uartBuffer.c_str())) {
         }
       }
-      uartBuffer = "";  // 버퍼 초기화
+}
+
+// MQTT Console/In message (MQTTService callback, main loop context). May hold several lines.
+void handleConsoleInput(const String& payload) {
+  int from = 0;
+  while (from <= (int)payload.length()) {
+    int nl = payload.indexOf('\n', from);
+    String line = payload.substring(from, nl < 0 ? payload.length() : nl);
+    from = (nl < 0) ? payload.length() + 1 : nl + 1;
+    line.trim();
+    if (line.length() == 0) continue;
+    Console.onInput(true);
+    processCommandLine(line);
+  }
+}
+
+void handleUartReceive() {
+  while (Serial.available()) {
+    char c = Serial.read();
+    uartBuffer += c;
+    lastUartTime = millis();  // 수신이 일어나면 시간 갱신
+    // Accept both LF and CR as command terminator.
+    if (c == '\n' || c == '\r') {
+      String line = uartBuffer;
+      uartBuffer = "";
+      line.trim();
+      // CRLF 조합에서 두 번째 종단문자로 인해 빈 라인이 들어올 수 있으므로 무시
+      if (line.length() == 0) {
+        continue;
+      }
+      Console.onInput(false);   // a Serial command brings console output back to Serial
+      processCommandLine(line);
+      continue;
     }
     // 버퍼 오버플로 방지
     if (uartBuffer.length() > UART_BUFFER_SIZE) {
@@ -2474,23 +2511,23 @@ void handleUartReceive() {
 void check_device_info(void)
 {
   uint64_t chipid = ESP.getEfuseMac(); // Get the chip ID
-    Serial.printf("Chip ID: %04X\n", (uint32_t)(chipid >> 32));
-  Serial.printf("MAC Address: %04X%08X\n", (uint32_t)(chipid >> 32), (uint32_t)chipid);
+    Console.printf("Chip ID: %04X\n", (uint32_t)(chipid >> 32));
+  Console.printf("MAC Address: %04X%08X\n", (uint32_t)(chipid >> 32), (uint32_t)chipid);
 
   // Flash Chip Size
-  Serial.printf("Flash Chip Size: %u MB\n", ESP.getFlashChipSize() / (1024 * 1024));
+  Console.printf("Flash Chip Size: %u MB\n", ESP.getFlashChipSize() / (1024 * 1024));
 
   // CPU Frequency
-  Serial.printf("CPU Frequency: %u MHz\n", ESP.getCpuFreqMHz());
+  Console.printf("CPU Frequency: %u MHz\n", ESP.getCpuFreqMHz());
 
   // SDK Version
-  Serial.printf("SDK Version: %s\n", ESP.getSdkVersion());
+  Console.printf("SDK Version: %s\n", ESP.getSdkVersion());
 
   // Chip Revision
-  Serial.printf("Chip Revision: %d\n", ESP.getChipRevision());
+  Console.printf("Chip Revision: %d\n", ESP.getChipRevision());
 
   // Free Heap Size
-  Serial.printf("Free Heap: %u bytes\n", ESP.getFreeHeap());
+  Console.printf("Free Heap: %u bytes\n", ESP.getFreeHeap());
 }
 
 static bool i2cReadReg(uint8_t addr, uint8_t reg, uint8_t &value) {
@@ -2514,7 +2551,7 @@ static bool i2cReadReg(uint8_t addr, uint8_t reg, uint8_t &value) {
 }
 
 static void runI2CAddressScanAndDump(void) {
-  Serial.println("=== I2C Address Scan Start ===");
+  Console.println("=== I2C Address Scan Start ===");
 
   uint8_t found[112];
   uint8_t foundCount = 0;
@@ -2524,34 +2561,44 @@ static void runI2CAddressScanAndDump(void) {
     uint8_t err = Wire.endTransmission();
     if (err == 0) {
       found[foundCount++] = addr;
-      Serial.printf("[I2C SCAN] found addr=0x%02X\n", addr);
+      Console.printf("[I2C SCAN] found addr=0x%02X\n", addr);
     }
   }
 
   if (foundCount == 0) {
-    Serial.println("[I2C SCAN] no device found");
-    Serial.println("=== I2C Address Scan End ===");
+    Console.println("[I2C SCAN] no device found");
+    Console.println("=== I2C Address Scan End ===");
     return;
   }
 
-  Serial.println("=== I2C Register Dump (0x00~0x03) ===");
+  Console.println("=== I2C Register Dump (0x00~0x03) ===");
   for (uint8_t i = 0; i < foundCount; i++) {
     uint8_t addr = found[i];
-    Serial.printf("[I2C DUMP] addr=0x%02X ", addr);
+    Console.printf("[I2C DUMP] addr=0x%02X ", addr);
+    if (addr >= 0x20 && addr <= 0x27) {
+      // PCF8574: no registers; a register byte would be written to the pins. 1-byte read only.
+      while (Wire.available()) Wire.read();
+      if (Wire.requestFrom(addr, (uint8_t)1) == 1) {
+        Console.printf("PCF8574 pins=0x%02X\n", (uint8_t)Wire.read());
+      } else {
+        Console.println("PCF8574 read ERR");
+      }
+      continue;
+    }
 
     for (uint8_t reg = 0x00; reg <= 0x03; reg++) {
       uint8_t v = 0xFF;
       bool ok = i2cReadReg(addr, reg, v);
       if (ok) {
-        Serial.printf("r%02X=0x%02X ", reg, v);
+        Console.printf("r%02X=0x%02X ", reg, v);
       } else {
-        Serial.printf("r%02X=ERR ", reg);
+        Console.printf("r%02X=ERR ", reg);
       }
     }
-    Serial.println();
+    Console.println();
   }
 
-  Serial.println("=== I2C Address Scan End ===");
+  Console.println("=== I2C Address Scan End ===");
 }
 
 #define PIN_BOOT 0  // Boot mode pin, set to GPIO0 (D0) for ESP32
@@ -2559,9 +2606,10 @@ void setup() {
   
   delay(100);                  // 핀 상태 안정화
 
-  Serial.begin(115200);
+  Serial.begin(kSerialBaud);
+  Console.begin();             // 출력 경로: Serial, MQTT 연결 시 Console/Out (Console.h)
   pinMode(PIN_BOOT, INPUT_PULLUP);
-  Serial.println("PIN_BOOT configured.");
+  Console.println("PIN_BOOT configured.");
 
   delay(1000); // Reset 후 1초 대기
 
@@ -2569,90 +2617,93 @@ void setup() {
   // I2C 진단 추가
   Wire.begin(19, 18); // SDA=19, SCL=18
   Wire.setClock(400000); // 전체 구간 400kHz 고정
-  Serial.println("I2C initialized at 400kHz");
+  Console.println("I2C initialized at 400kHz");
 
-  // Boot 직후 DAC를 안전값(0 target)으로 즉시 기록해 모터 drive 시간을 최소화한다.
-  dac7678Manager.init();
-  Serial.println("DAC7678 early-safe init done.");
-  
-  // I2C 주소 스캔 및 레지스터 덤프
-  runI2CAddressScanAndDump();
-  
-  // Serial.println("=== I2C Device Scan ===");
+  // I/O 보드 장치 점검 → 모드 결정. DAC가 있으면 즉시 안전값(0) 기록 (모터 drive 시간 최소화).
+  // 장치가 하나도 없으면 NOHW(시뮬레이션): 하드웨어 루프를 건너뛰고 보드 ID 0(MASTER)로 동작.
+  hwBootDetect();
+  if (hwActive()) {
+    // I2C 주소 스캔 및 레지스터 덤프 (0x20~0x27 PCF8574는 1바이트 읽기만)
+    runI2CAddressScanAndDump();
+  }
+
+  // Console.println("=== I2C Device Scan ===");
   // bool i2c_found = false;
   // for (byte addr = 8; addr < 120; addr++) {
   //   Wire.beginTransmission(addr);
   //   byte error = Wire.endTransmission();
   //   if (error == 0) {
-  //     Serial.printf("I2C device found at 0x%02X\n", addr);
+  //     Console.printf("I2C device found at 0x%02X\n", addr);
   //     i2c_found = true;
   //   }
   // }
   // if (!i2c_found) {
-  //   Serial.println("No I2C devices found! Check wiring:");
-  //   Serial.println("- SDA (GPIO19) connection");
-  //   Serial.println("- SCL (GPIO18) connection");
-  //   Serial.println("- 4.7kΩ pull-up resistors");
-  //   Serial.println("- 3.3V power supply");
+  //   Console.println("No I2C devices found! Check wiring:");
+  //   Console.println("- SDA (GPIO19) connection");
+  //   Console.println("- SCL (GPIO18) connection");
+  //   Console.println("- 4.7kΩ pull-up resistors");
+  //   Console.println("- 3.3V power supply");
   // }
-  // Serial.println("=====================");
+  // Console.println("=====================");
 
   configManager.load();
   printTemperatureLimitBootInfo();
   check_device_info();
 
   // I2C 초기화 완료 후 보드 ID 읽기 (WiFi 설정 전에 확인)
-  TCA9534_Setup();      // IO Expander 초기화 (Board ID 읽기를 위해 먼저 실행)
-  rSys.hw_bd_id_num = Get_Board_ID_Number();
-
-  uint8_t io21CfgBoot = Get_IO21_Config_Status();
-  uint8_t io21OutBoot = Get_IO21_Output_Port_Status();
-  uint8_t io21InBoot = Get_IO21_Raw_Port_Status();
-  Serial.printf("[HW BD ID BOOT] cfg=0x%02X out=0x%02X in=0x%02X id=%d\n",
-                io21CfgBoot,
-                io21OutBoot,
-                io21InBoot,
-                (int)(io21InBoot & 0x0F));
+  hwBootInitDevices();   // I/O 보드 없음: 보드 ID 0(MASTER) / 있음: TCA9534 초기화 후 보드 ID 읽기
+  if (hwActive() && g_hwDev.tcaIo) {
+    uint8_t io21CfgBoot = Get_IO21_Config_Status();
+    uint8_t io21OutBoot = Get_IO21_Output_Port_Status();
+    uint8_t io21InBoot = Get_IO21_Raw_Port_Status();
+    Console.printf("[HW BD ID BOOT] cfg=0x%02X out=0x%02X in=0x%02X id=%d\n",
+                  io21CfgBoot,
+                  io21OutBoot,
+                  io21InBoot,
+                  (int)(io21InBoot & 0x0F));
+  }
 
   // CAN 모드 결정
   bool isMasterMode = (rSys.hw_bd_id_num == 0);
-  g_canCommEnabled = loadCanCommEnableFlag();
+  g_canCommEnabled = hwActive() ? loadCanCommEnableFlag() : false;
   g_mqttLogEnabled = loadMqttLogEnableFlag();
 
-  Serial.printf("Board ID Number: %d -> %s MODE\n", 
+  Console.printf("Board ID Number: %d -> %s MODE\n", 
                 rSys.hw_bd_id_num, 
                 isMasterMode ? "CAN MASTER" : "CAN SLAVE");
-  Serial.printf("[CAN CFG] Boot flag: %s\n", g_canCommEnabled ? "ENABLED" : "DISABLED");
-  Serial.printf("[MQTT CFG] Boot flag: %s\n", g_mqttLogEnabled ? "ENABLED" : "DISABLED");
+  Console.printf("[CAN CFG] Boot flag: %s\n", g_canCommEnabled ? "ENABLED" : "DISABLED");
+  Console.printf("[MQTT CFG] Boot flag: %s\n", g_mqttLogEnabled ? "ENABLED" : "DISABLED");
 
-  Serial.println("ConfigManager loaded.");
+  Console.println("ConfigManager loaded.");
   bool wifiConnected = false;
   
   // WiFi 및 MQTT는 MASTER 모드에서만 활성화
   if (isMasterMode) {
     if (digitalRead(PIN_BOOT) == LOW || !configManager.hasValidWiFiConfig()) {
-      Serial.println("Entering AP mode (PIN_BOOT LOW or no valid WiFi config).");
+      Console.println("Entering AP mode (PIN_BOOT LOW or no valid WiFi config).");
       wifiManager.startAPMode(); // This function blocks until reboot
     } else {
-      Serial.println("Connecting to WiFi with stored credentials.");
+      Console.println("Connecting to WiFi with stored credentials.");
       wifiConnected = wifiManager.connectToWiFi();
     }
     // Initialize NTP only when WiFi is connected.
     if (wifiConnected) {
       timeService.init(); 
-      Serial.println("NTP Time Service initialized.");
+      Console.println("NTP Time Service initialized.");
     } else {
-      Serial.println("[NET-FAIL] Skip NTP init (WiFi not connected).");
+      Console.println("[NET-FAIL] Skip NTP init (WiFi not connected).");
     }
   } else {
-    Serial.println("SLAVE MODE: WiFi and MQTT disabled, using CAN communication only.");
+    Console.println("SLAVE MODE: WiFi and MQTT disabled, using CAN communication only.");
     
     // SLAVE 모드: 8채널 ADC 활성화 (WiFi 충돌 없음)
     initInternalADC_AllChannels();
   }
   
   uartService.init();
-  
+  SerialProto::begin(FIRMWARE_VERSION, BUILD_TIMESTAMP, kSerialBaud);
+  Console.printf("[FW] BOPDrv firmware %s (build %s)\n", FIRMWARE_VERSION, BUILD_TIMESTAMP);
+
   // CAN 초기화 (500kbps) - MASTER/SLAVE 모드 설정
   if (g_canCommEnabled) {
     if (isMasterMode) {
@@ -2694,66 +2745,63 @@ void setup() {
       canTxControl.txDelayTime = 50; // 50ms
       
       uint32_t slaveAddress = 0x100 + (rSys.hw_bd_id_num * 0x100);
-      Serial.printf("CAN SLAVE initialized: Interrupt-based RX, Will transmit on 0x%03X\n", slaveAddress);
-      Serial.printf("CAN SLAVE: Waiting for data from Board %d\n", canTxControl.prevBoardId);
+      Console.printf("CAN SLAVE initialized: Interrupt-based RX, Will transmit on 0x%03X\n", slaveAddress);
+      Console.printf("CAN SLAVE: Waiting for data from Board %d\n", canTxControl.prevBoardId);
     }
   } else {
-    Serial.println("[CAN CFG] CAN communication is DISABLED. CAN init skipped.");
+    Console.println("[CAN CFG] CAN communication is DISABLED. CAN init skipped.");
   }
   
   // MQTT 연결은 MASTER 모드에서만
   if (isMasterMode) {
     if (!wifiConnected) {
-      Serial.println("[NET-FAIL] Skip MQTT init (WiFi not connected).");
+      Console.println("[NET-FAIL] Skip MQTT init (WiFi not connected).");
     } else if (g_mqttLogEnabled) {
       // MQTT log number는 Flash 저장값 사용 (HW SEL ID 자동 덮어쓰기 제거)
-      Serial.printf("[MQTT] mqttlogNumber from Flash: %d\n", configManager.getConfig().mqttlogNumber);
+      Console.printf("[MQTT] mqttlogNumber from Flash: %d\n", configManager.getConfig().mqttlogNumber);
 
       if (!mqttService.begin(configManager.getConfig().mqttServer,
                              configManager.getConfig().mqttPort,
                              configManager.getConfig().mqttClientId,
                              configManager.getConfig().mqttId,
                              configManager.getConfig().mqttPass)) {
-        Serial.println("[MQTT] Initialization failed. Continuing without MQTT.");
+        Console.println("[MQTT] Initialization failed. Continuing without MQTT.");
       }
     } else {
-      Serial.println("[MQTT CFG] MQTT log disabled. MQTT connection skipped at boot.");
+      Console.println("[MQTT CFG] MQTT log disabled. MQTT connection skipped at boot.");
     }
   } else {
-    Serial.println("SLAVE MODE: MQTT service disabled.");
+    Console.println("SLAVE MODE: MQTT service disabled.");
   }
   
   ioBoard.init();       // board resource value init
   // TCA9534_Setup();      // IO Expander 초기화 (이미 위에서 실행됨)
   
-  Serial.println("IOBoard Service initialized.");
+  Console.println("IOBoard Service initialized.");
   
-  ads1015Manager.init();  // ADS1015 ADC 초기화
-  Serial.println("ADS1015 ADC Manager initialized.");
   
-  Serial.println("DAC7678 I2C Manager initialized (already early-safe initialized).");
+  Console.println("DAC7678 I2C Manager initialized (already early-safe initialized).");
   
   // ESP32 내부 ADC 초기화 - SLAVE 모드에서는 8채널 모두 활성화
   if (isMasterMode) {
     initInternalADC();  // 기존 6채널 초기화
-    Serial.println("ESP32 Internal ADC initialized (6 channels for MASTER).");
+    Console.println("ESP32 Internal ADC initialized (6 channels for MASTER).");
   } else {
     initInternalADC_AllChannels();  // 8채널 모두 활성화
-    Serial.println("ESP32 Internal ADC initialized (8 channels for SLAVE).");
+    Console.println("ESP32 Internal ADC initialized (8 channels for SLAVE).");
   }  // ESP32 내부 DAC 초기화
   initInternalDAC();
-  Serial.println("ESP32 Internal DAC initialized.");
+  Console.println("ESP32 Internal DAC initialized.");
   
   // GPIO 입출력 초기화
   initGPIO();
-  Serial.println("GPIO Input/Output initialized.");
+  Console.println("GPIO Input/Output initialized.");
   
-  // MAX31856 Thermocouple 초기화
-  initThermoCoupleSystem();
-  Serial.println("MAX31856 Thermocouple System initialized.");
+  // ADS1015 / MAX31856 초기화 (I/O 보드가 있을 때만), 최종 모드와 장치 요약 출력
+  hwBootInitSensors();
   
   timeService.start1msTimer();
-  Serial.println("1ms Timer started.");
+  Console.println("1ms Timer started.");
   printConfig();
   
   // Batagota 제어 알고리즘 초기화
@@ -2762,11 +2810,11 @@ void setup() {
   batagota.clearErrorHistory();  // Boot 시 Error history 초기화
   applyOperationModeTemperatureLimits();
   batagota.stateInit();  // State Machine 초기화
-  Serial.println("Batagota Control Algorithm initialized.");
-  Serial.println("  - ADC Channels: NTC_Thermistor_0, NTC_Thermistor_1");
-  Serial.println("  - Temperature Channels: BBQ1, BBQ2, BBQ3, BBQ4, SMOKE_TANK, OUTSIDE");
-  Serial.println("  - All channels auto-initialized with enum-based definitions");
-  Serial.println("  - State Machine: START_INIT");
+  Console.println("Batagota Control Algorithm initialized.");
+  Console.println("  - ADC Channels: NTC_Thermistor_0, NTC_Thermistor_1");
+  Console.println("  - Temperature Channels: BBQ1, BBQ2, BBQ3, BBQ4, SMOKE_TANK, OUTSIDE");
+  Console.println("  - All channels auto-initialized with enum-based definitions");
+  Console.println("  - State Machine: START_INIT");
 }
 
 void mqtt_cmd_check(void) {   // uart command send to io board by Seril1 uart channel
@@ -2776,7 +2824,7 @@ void mqtt_cmd_check(void) {   // uart command send to io board by Seril1 uart ch
       // apply updated FET value here if needed (e.g., digitalWrite)
       // ioBoardBackup.fet[i] = ioBoard.fet[i];          // backup copy from io board uart status message
       // String msg = "FET[" + String(i) + "]=" + String(ioBoard.fet[i]);
-      // Serial.println(msg);
+      // Console.println(msg);
     }
   }
   for (int i = 0; i < 2; i++) {
@@ -2784,18 +2832,17 @@ void mqtt_cmd_check(void) {   // uart command send to io board by Seril1 uart ch
       // apply updated DAC value here if needed
       // ioBoardBackup.dac[i] = ioBoard.dac[i];          // backup copy from io board uart status message
       // String msg = "DAC[" + String(i) + "]=" + String(ioBoard.dac[i], 2);
-      // Serial.println(msg);
+      // Console.println(msg);
     }
     if (ioBoard.gpo[i] != ioBoardBackup.gpo[i]) {
       // apply updated GPO value here if needed
       // ioBoardBackup.gpo[i] = ioBoard.gpo[i];          // backup copy from io board uart status message
       // String msg = "GPO[" + String(i) + "]=" + String(ioBoard.gpo[i]);
-      // Serial.println(msg);
+      // Console.println(msg);
     }
   }
 }
 void loop() {
-  bool mcu_only_flag =false;
   static unsigned long max_loop_time_ms=0;
   unsigned long loop_start_ms = millis();
   
@@ -2867,7 +2914,7 @@ void loop() {
       if (canInterruptFlag) {
           canInterruptFlag = false;
           processCAN_RX_Interrupt();
-          // Serial.print("M"); // MASTER에서 interrupt 수신 표시
+          // Console.print("M"); // MASTER에서 interrupt 수신 표시
       }
 
       // CANService loop (하드웨어 레벨 메시지 감지)
@@ -2891,10 +2938,10 @@ void loop() {
     if (rSys.hw_bd_id_num == 0 && g_mqttLogEnabled && WiFi.status() == WL_CONNECTED) {
       // MQTT publish 전에 연결 상태 확인
       mqttService.loop(); // MQTT loop to maintain connection and process messages
-      if (client.connected()) {
+      if (mqttService.isConnected()) {
         mqttService.publish();
       } else {
-        // Serial.println("[MAIN] MQTT not connected, skipping publish");
+        // Console.println("[MAIN] MQTT not connected, skipping publish");
       }
     }
     
@@ -2913,9 +2960,11 @@ void loop() {
 
   else if(currentMillis - Millis100mSec >= interval100mSec){      // 100mSec loop
     Millis100mSec = currentMillis;
-    if(mcu_only_flag != true){
+    if (hwActive()) {
       // ADS1015 ADC 데이터 읽기 (100ms마다)
-      ads1015Manager.updateData();
+      if (g_hwDev.ads48 || g_hwDev.ads49) {
+        ads1015Manager.updateData();
+      }
 
       // Debug JSON의 adc 필드와 ba+get ADC 값을 동일 소스로 맞춘다.
       for (int i = 0; i < 8; i++) {
@@ -2951,7 +3000,9 @@ void loop() {
       UpdateBuzzerDriver100mSec();
       
       // DAC7678 업데이트 (100ms마다)
-      dac7678Manager.updateOutputs();
+      if (g_hwDev.dac) {
+        dac7678Manager.updateOutputs();
+      }
 
       // TCA9534 업데이트 (100ms마다)
       TCA9534_Update();  // FET & LED status update
@@ -2960,7 +3011,7 @@ void loop() {
 
   else if(currentMillis - Millis200mSec >= interval200mSec){      // 250mSec loop
     Millis200mSec = currentMillis;
-    if(mcu_only_flag != true){
+    if (hwActive() && g_hwDev.max31856) {
       // MAX31856 TC 데이터 읽기 (250ms마다)
       Get_MAX31856_Data();
     }
@@ -2970,6 +3021,8 @@ void loop() {
   updateInternalDAC();
   
   handleUartReceive();  // UART 메시지 수신 체크
+  Console.pump();       // MQTT 상태에 따라 출력 경로 전환, Console/Out 발행
+  SerialProto::loop(millis());  // in/out 스트림 주기 발행
   if (flag_1s) {
     flag_1s = false;
   }
@@ -2983,7 +3036,7 @@ void loop() {
   unsigned long loop_elapsed_ms = millis() - loop_start_ms;
   if (loop_elapsed_ms > max_loop_time_ms) {
     max_loop_time_ms = loop_elapsed_ms;
-    Serial.printf("Max loop time: %lu ms\n", max_loop_time_ms);
+    Console.printf("Max loop time: %lu ms\n", max_loop_time_ms);
   }
 }
 
@@ -2993,7 +3046,7 @@ void loop() {
 ////////////////////////////////////////////////////////////////////////////////
 // MQTT 로그 토픽 처리 함수
 void handleLogTopic(const String& message) {
-  Serial.println("[MQTT Log] " + message);
+  Console.println("[MQTT Log] " + message);
   // 로그 메시지 처리 로직을 여기에 추가할 수 있습니다.
   // 예: SD 카드에 저장, 특정 로그 레벨 필터링 등
 }
@@ -3005,7 +3058,7 @@ void sendIOBoardCommand(const String& type, int channel, int value) {
   String cmd = "EXCTL_:set:";
   cmd += type;
   cmd += "=" + String(channel) + ":" + String(value) + ":0\r\n";
-  Serial.print(cmd);
+  Console.print(cmd);
 }
 // MQTT 콜백 및 명령 처리 함수들
 // void handleCmdTopic(String payload) {
@@ -3013,7 +3066,7 @@ void handleCmdTopic(const String& payload){
   StaticJsonDocument<512> doc;
   DeserializationError error = deserializeJson(doc, payload);
   if (error) {
-    Serial.println("JSON parse error");
+    Console.println("JSON parse error");
     return;
   }
 
@@ -3026,7 +3079,7 @@ void handleCmdTopic(const String& payload){
   if (doc.containsKey("set")) {
     JsonArray setArr = doc["set"].as<JsonArray>();
     if (setArr.isNull() || setArr.size() != 3) {
-      Serial.println("[MQTT CMD] Invalid set payload. Use {\"set\":[cmd,ch,val]}");
+      Console.println("[MQTT CMD] Invalid set payload. Use {\"set\":[cmd,ch,val]}");
       return;
     }
 
@@ -3034,52 +3087,52 @@ void handleCmdTopic(const String& payload){
     int ch = setArr[1] | INT32_MIN;
     int val = setArr[2] | INT32_MIN;
     if (cmd == INT32_MIN || ch == INT32_MIN || val == INT32_MIN) {
-      Serial.println("[MQTT CMD] Invalid set payload value type");
+      Console.println("[MQTT CMD] Invalid set payload value type");
       return;
     }
 
     switch (cmd) {
       case 7: {
         if (ch < 0 || ch > 7 || (val != 0 && val != 1)) {
-          Serial.println("[MQTT CMD] set=7 invalid range (ch:0~7, val:0|1)");
+          Console.println("[MQTT CMD] set=7 invalid range (ch:0~7, val:0|1)");
           return;
         }
         relayStatus[ch] = val;
-        Serial.printf("[MQTT CMD] RELAY CH%d <- %d\n", ch, val);
+        Console.printf("[MQTT CMD] RELAY CH%d <- %d\n", ch, val);
         return;
       }
       case 8: {
         if (ch < 0 || ch > 1 || (val != 0 && val != 1)) {
-          Serial.println("[MQTT CMD] set=8 invalid range (ch:0~1, val:0|1)");
+          Console.println("[MQTT CMD] set=8 invalid range (ch:0~1, val:0|1)");
           return;
         }
         ioBoard.gpo[ch] = val;
-        Serial.printf("[MQTT CMD] GPO CH%d <- %d\n", ch, val);
+        Console.printf("[MQTT CMD] GPO CH%d <- %d\n", ch, val);
         return;
       }
       case 9: {
         if (ch < 0 || ch > 7 || (val != 0 && val != 1)) {
-          Serial.println("[MQTT CMD] set=9 invalid range (ch:0~7, val:0|1)");
+          Console.println("[MQTT CMD] set=9 invalid range (ch:0~7, val:0|1)");
           return;
         }
         ioBoard.fet[ch] = val;
         Set_TCA9534_FET_ch_Status((uint8_t)ch, (uint8_t)val);
         ioBoardBackup.fet[ch] = val;
-        Serial.printf("[MQTT CMD] FET CH%d <- %d\n", ch, val);
+        Console.printf("[MQTT CMD] FET CH%d <- %d\n", ch, val);
         return;
       }
       case 10: {
         if (ch < 0 || ch > 1 || val < 0 || val > 4095) {
-          Serial.println("[MQTT CMD] set=10 invalid range (ch:0~1, val:0~4095)");
+          Console.println("[MQTT CMD] set=10 invalid range (ch:0~1, val:0~4095)");
           return;
         }
         ioBoard.dac[ch] = (float)val;
-        Serial.printf("[MQTT CMD] INT_DAC CH%d <- %d\n", ch, val);
+        Console.printf("[MQTT CMD] INT_DAC CH%d <- %d\n", ch, val);
         return;
       }
       case 11: {
         if (ch < 0 || ch > 7) {
-          Serial.println("[MQTT CMD] set=11 invalid range (ch:0~7)");
+          Console.println("[MQTT CMD] set=11 invalid range (ch:0~7)");
           return;
         }
         int extDacTarget = val;
@@ -3089,21 +3142,21 @@ void handleCmdTopic(const String& payload){
           extDacTarget = 500;
         }
         ioBoard.dac7678_target[ch] = extDacTarget;
-        Serial.printf("[MQTT CMD] EXT_DAC CH%d <- %d (%.2fV)\n", ch, extDacTarget, extDacTarget / 100.0f);
+        Console.printf("[MQTT CMD] EXT_DAC CH%d <- %d (%.2fV)\n", ch, extDacTarget, extDacTarget / 100.0f);
         return;
       }
       case 20: {
         if (ch < 0 || ch >= configManager.getRecipeCount()) {
-          Serial.printf("[MQTT CMD] set=20 invalid recipe index. Use 0-%u\n", (unsigned)(configManager.getRecipeCount() - 1));
+          Console.printf("[MQTT CMD] set=20 invalid recipe index. Use 0-%u\n", (unsigned)(configManager.getRecipeCount() - 1));
           return;
         }
         configManager.setOperationMode((uint8_t)ch);
         applyOperationModeTemperatureLimits();
-        Serial.printf("[MQTT CMD] ACTIVE_RECIPE <- %d\n", ch);
+        Console.printf("[MQTT CMD] ACTIVE_RECIPE <- %d\n", ch);
         return;
       }
       default:
-        Serial.printf("[MQTT CMD] Unsupported set cmd=%d. Fallback to legacy handler\n", cmd);
+        Console.printf("[MQTT CMD] Unsupported set cmd=%d. Fallback to legacy handler\n", cmd);
         break;
     }
   }
@@ -3111,7 +3164,7 @@ void handleCmdTopic(const String& payload){
   if (doc.containsKey("run")) {
     JsonArray runArr = doc["run"].as<JsonArray>();
     if (runArr.isNull() || runArr.size() != 3) {
-      Serial.println("[MQTT CMD] Invalid run payload. Use {\"run\":[cmd,arg1,arg2]}");
+      Console.println("[MQTT CMD] Invalid run payload. Use {\"run\":[cmd,arg1,arg2]}");
       return;
     }
 
@@ -3119,34 +3172,34 @@ void handleCmdTopic(const String& payload){
     int arg1 = runArr[1] | INT32_MIN;
     int arg2 = runArr[2] | INT32_MIN;
     if (cmd == INT32_MIN || arg1 == INT32_MIN || arg2 == INT32_MIN) {
-      Serial.println("[MQTT CMD] Invalid run payload value type");
+      Console.println("[MQTT CMD] Invalid run payload value type");
       return;
     }
 
     String uartLine = "ba+run=" + String(cmd) + "," + String(arg1) + "," + String(arg2);
     if (!batagota.handleUartCommandLine(uartLine.c_str())) {
-      Serial.println("[MQTT CMD] run command rejected by Batagota parser");
+      Console.println("[MQTT CMD] run command rejected by Batagota parser");
       return;
     }
-    Serial.printf("[MQTT CMD] %s\n", uartLine.c_str());
+    Console.printf("[MQTT CMD] %s\n", uartLine.c_str());
     return;
   }
 
   if (doc.containsKey("recipe")) {
     JsonObject recipeObj = doc["recipe"].as<JsonObject>();
     if (recipeObj.isNull()) {
-      Serial.println("[MQTT CMD] Invalid recipe payload. Use {\"recipe\":{...}}");
+      Console.println("[MQTT CMD] Invalid recipe payload. Use {\"recipe\":{...}}");
       return;
     }
 
     int recipeNo = recipeObj["recipe_no"] | -1;
     int stageNo = recipeObj["stage_no"] | -1;
     if (recipeNo < 0 || recipeNo >= configManager.getRecipeCount()) {
-      Serial.printf("[MQTT CMD] Invalid recipe_no. Use 0-%u\n", (unsigned)(configManager.getRecipeCount() - 1));
+      Console.printf("[MQTT CMD] Invalid recipe_no. Use 0-%u\n", (unsigned)(configManager.getRecipeCount() - 1));
       return;
     }
     if (stageNo < 0 || stageNo > 3) {
-      Serial.println("[MQTT CMD] Invalid stage_no. Use 0~3");
+      Console.println("[MQTT CMD] Invalid stage_no. Use 0~3");
       return;
     }
 
@@ -3158,12 +3211,12 @@ void handleCmdTopic(const String& payload){
     }
 
     if (dataObj.isNull()) {
-      Serial.println("[MQTT CMD] Invalid recipe.data object");
+      Console.println("[MQTT CMD] Invalid recipe.data object");
       return;
     }
 
     if (!applyRecipeJsonByStage((uint8_t)recipeNo, (uint8_t)stageNo, dataObj)) {
-      Serial.println("[MQTT CMD] Failed to apply recipe JSON (validation failed)");
+      Console.println("[MQTT CMD] Failed to apply recipe JSON (validation failed)");
       return;
     }
 
@@ -3171,7 +3224,7 @@ void handleCmdTopic(const String& payload){
       applyOperationModeTemperatureLimits();
     }
 
-    Serial.printf("[MQTT CMD] RECIPE_JSON applied: recipe=%d stage=%d\n", recipeNo, stageNo);
+    Console.printf("[MQTT CMD] RECIPE_JSON applied: recipe=%d stage=%d\n", recipeNo, stageNo);
     return;
   }
 
@@ -3221,11 +3274,11 @@ void handleCmdTopic(const String& payload){
       
       if (val != ioBoard.dac7678_target[i]) {
         ioBoard.dac7678_target[i] = val;
-        Serial.print("DAC7678 Target CH");
-        Serial.print(i);
-        Serial.print(": ");
-        Serial.print(val / 100.0, 2);
-        Serial.println("V");
+        Console.print("DAC7678 Target CH");
+        Console.print(i);
+        Console.print(": ");
+        Console.print(val / 100.0, 2);
+        Console.println("V");
       }
     }
   }
@@ -3252,7 +3305,7 @@ void handleCmdTopic(const String& payload){
       
       if (val != ioBoard.pwm[i]) {
         setPWMValue(i, val);  // PWM 설정 함수 호출
-        Serial.printf("PWM CH%d set to %d via MQTT\n", i, val);
+        Console.printf("PWM CH%d set to %d via MQTT\n", i, val);
       }
     }
   }
@@ -3269,7 +3322,7 @@ void handleCmdTopic(const String& payload){
   //     if (val != ioBoard.led[i]) {
         
   //       ioBoard.led[i] = val;
-  //       // Serial.printf("LED CH%d set to %d via MQTT\n", i+1, val);  // CH1,2,3,4로 표시
+  //       // Console.printf("LED CH%d set to %d via MQTT\n", i+1, val);  // CH1,2,3,4로 표시
   //     }
   //   }
   // }
@@ -3280,9 +3333,9 @@ void handleCmdTopic(const String& payload){
     if (mode >= 0 && mode < 4) {
       configManager.setOperationMode((uint8_t)mode);
       applyOperationModeTemperatureLimits();
-      Serial.printf("[CFG] OP_MODE updated: %d\n", mode);
+      Console.printf("[CFG] OP_MODE updated: %d\n", mode);
     } else {
-      Serial.printf("[CFG] Invalid OP_MODE: %d (valid: 0~3)\n", mode);
+      Console.printf("[CFG] Invalid OP_MODE: %d (valid: 0~3)\n", mode);
     }
   }
 
@@ -3300,9 +3353,9 @@ void handleCmdTopic(const String& payload){
         if ((uint8_t)mode == configManager.getOperationMode()) {
           applyOperationModeTemperatureLimits();
         }
-        Serial.printf("[CFG] TEMP_LIMIT_MODE updated: mode=%d low=%.2f high=%.2f\n", mode, low, high);
+        Console.printf("[CFG] TEMP_LIMIT_MODE updated: mode=%d low=%.2f high=%.2f\n", mode, low, high);
       } else {
-        Serial.println("[CFG] Invalid TEMP_LIMIT_MODE payload");
+        Console.println("[CFG] Invalid TEMP_LIMIT_MODE payload");
       }
     }
   }
@@ -3313,9 +3366,9 @@ void handleCmdTopic(const String& payload){
     int sec = doc["PELLET_FEED_SEC"] | -1;
     if (sec > 0 && sec <= 600) {
       configManager.setPelletFeedDurationSec((uint16_t)sec);
-      Serial.printf("[CFG] PELLET_FEED_SEC updated: %d\n", sec);
+      Console.printf("[CFG] PELLET_FEED_SEC updated: %d\n", sec);
     } else {
-      Serial.println("[CFG] Invalid PELLET_FEED_SEC (valid: 1~600)");
+      Console.println("[CFG] Invalid PELLET_FEED_SEC (valid: 1~600)");
     }
   }
 }
@@ -3403,7 +3456,7 @@ void CANPacketManager::createSensorPacket(CANSensorPacket_t* packet) {
     packet->build_timestamp = getBuildTimestamp32();
     
     // 디버깅: 빌드 타임스탬프 확인
-    // Serial.printf("[DEBUG] Build timestamp: 0x%08X -> %s\n", 
+    // Console.printf("[DEBUG] Build timestamp: 0x%08X -> %s\n", 
     //               packet->build_timestamp, 
     //               decodeBuildTimestamp(packet->build_timestamp).c_str());
     
@@ -3416,25 +3469,25 @@ bool CANPacketManager::parseSensorPacket(const CANSensorPacket_t* packet) {
     // 체크섬 검증
     uint8_t calculatedChecksum = calculateChecksum(packet);
     if (calculatedChecksum != packet->checksum) {
-        Serial.printf("CAN: Checksum error (calc=0x%02X, recv=0x%02X)\n", 
+        Console.printf("CAN: Checksum error (calc=0x%02X, recv=0x%02X)\n", 
                      calculatedChecksum, packet->checksum);
         return false;
     }
     
     // 패킷 타입 확인
     if (packet->packet_type != 0) {
-        Serial.printf("CAN: Invalid packet type: %d\n", packet->packet_type);
+        Console.printf("CAN: Invalid packet type: %d\n", packet->packet_type);
         return false;
     }
     
-    Serial.printf("CAN: Received sensor data from Board ID %d (seq=%d)\n", 
+    Console.printf("CAN: Received sensor data from Board ID %d (seq=%d)\n", 
                  packet->board_id, packet->sequence);
     
     // 데이터 출력 (선택적)
-    Serial.printf("  FET: 0x%02X, GPIO_IN: 0x%02X, GPIO_OUT: 0x%02X\n",
+    Console.printf("  FET: 0x%02X, GPIO_IN: 0x%02X, GPIO_OUT: 0x%02X\n",
                  packet->fet_status, packet->gpio_input, packet->gpio_output);
     
-    Serial.printf("  TC: [%.1f, %.1f, %.1f, %.1f]°C\n",
+    Console.printf("  TC: [%.1f, %.1f, %.1f, %.1f]°C\n",
                  packet->thermocouple[Batagota::TC_NEAR_IGNITOR]/10.0, packet->thermocouple[Batagota::TC_FAR_IGNITOR]/10.0,
                  packet->thermocouple[Batagota::TC_FRONT_OVEN]/10.0, packet->thermocouple[Batagota::TC_BACK_OVEN]/10.0);
     
@@ -3448,7 +3501,7 @@ bool CANPacketManager::startSequentialTransmission(uint32_t canId, const CANSens
   }
 
     if (canTxState.isTransmitting) {
-        Serial.println("CAN: Already transmitting, cannot start new transmission");
+        Console.println("CAN: Already transmitting, cannot start new transmission");
         return false;
     }
     
@@ -3467,7 +3520,7 @@ bool CANPacketManager::startSequentialTransmission(uint32_t canId, const CANSens
     }
     
     if (!validIdRange) {
-        Serial.printf("CAN: Invalid base ID 0x%03X (expected: 0x100, 0x200, 0x300, etc.)\n", canId);
+        Console.printf("CAN: Invalid base ID 0x%03X (expected: 0x100, 0x200, 0x300, etc.)\n", canId);
         return false;
     }
     
@@ -3545,14 +3598,14 @@ void CANPacketManager::handleSequentialTransmission() {
       canMasterTxFailCount = 0;
     } else {
       canMasterTxFailCount++;
-      Serial.printf("CAN TX fail: %d/%d (ID=0x%03X)\n",
+      Console.printf("CAN TX fail: %d/%d (ID=0x%03X)\n",
               canMasterTxFailCount,
               MAX_CAN_TX_FAIL_COUNT,
               messageId);
 
       if (canMasterTxFailCount >= MAX_CAN_TX_FAIL_COUNT) {
         setCanCommEnable(false, "TX_FAIL_10", true);
-        Serial.println("[CAN CFG] Auto-disabled due to 10 consecutive TX failures");
+        Console.println("[CAN CFG] Auto-disabled due to 10 consecutive TX failures");
       }
     }
 }
@@ -3561,7 +3614,7 @@ void CANPacketManager::handleSequentialTransmission() {
 void CANPacketManager::sendPacketAsMultipleCANMessages(uint32_t canId, const CANSensorPacket_t* packet) {
     // 새로운 순차 전송 방식 사용 (10ms 간격)
     if (!startSequentialTransmission(canId, packet)) {
-        Serial.println("CAN: Failed to start sequential transmission");
+        Console.println("CAN: Failed to start sequential transmission");
     }
 }
 
@@ -3588,12 +3641,12 @@ void handleCANMasterCommunication() {
         }
         
         if (hasSlaveResponse) {
-            // Serial.println("CAN MASTER: SLAVE response detected - resuming immediately");
+            // Console.println("CAN MASTER: SLAVE response detected - resuming immediately");
             canMasterSuspended = false;
             canMasterFailCount = 0;
         } else if (currentTime - canMasterSuspendTime >= CAN_RETRY_INTERVAL) {
             // 30초 후 재시도 (응답이 없는 경우)
-            // Serial.println("CAN MASTER: Retrying after 30s suspension...");
+            // Console.println("CAN MASTER: Retrying after 30s suspension...");
             canMasterSuspended = false;
             canMasterFailCount = 0;
             // Slave 응답 상태 초기화
@@ -3615,7 +3668,7 @@ void handleCANMasterCommunication() {
     // 순차 전송이 완료된 경우 상태 업데이트
     if (canMasterTransmitting && !canPacketManager.isTransmissionActive()) {
         canMasterTransmitting = false;
-        // Serial.printf("CAN MASTER: Transmission completed at %lu ms\n", currentTime);
+        // Console.printf("CAN MASTER: Transmission completed at %lu ms\n", currentTime);
         
         // 응답 체크 - 실제 SLAVE 응답이 있었는지 확인
         bool hasSlaveResponse = false;
@@ -3624,30 +3677,30 @@ void handleCANMasterCommunication() {
             if (canSlaveResponseReceived[i]) {
                 hasSlaveResponse = true;
                 responseCount++;
-                // Serial.printf("CAN MASTER: Response from SLAVE %d detected\n", i + 1);
+                // Console.printf("CAN MASTER: Response from SLAVE %d detected\n", i + 1);
             }
         }
         
-        // Serial.printf("CAN MASTER: Total responses received: %d/16 slaves\n", responseCount);
+        // Console.printf("CAN MASTER: Total responses received: %d/16 slaves\n", responseCount);
         
         if (hasSlaveResponse) {
             canMasterFailCount = 0; // 응답이 있으면 실패 카운터 리셋
             // SLAVE 응답이 하나라도 있으면 전송 중지 해제
             if (canMasterSuspended) {
                 canMasterSuspended = false;
-                // Serial.println("CAN MASTER: Resuming transmission - SLAVE response detected");
+                // Console.println("CAN MASTER: Resuming transmission - SLAVE response detected");
             }
-            // Serial.println("CAN MASTER: Cycle completed with SLAVE responses");
+            // Console.println("CAN MASTER: Cycle completed with SLAVE responses");
         } else {
             canMasterFailCount++;
-            // Serial.printf("CAN MASTER: No response received (fail count: %d/%d)\n", 
+            // Console.printf("CAN MASTER: No response received (fail count: %d/%d)\n", 
             //              canMasterFailCount, MAX_CAN_FAIL_COUNT);
             
             // 최대 실패 횟수 도달 시 전송 중지 (모든 SLAVE 응답이 없을 때만)
             if (canMasterFailCount >= MAX_CAN_FAIL_COUNT) {
                 canMasterSuspended = true;
                 canMasterSuspendTime = currentTime;
-                // Serial.println("CAN MASTER: Suspended transmission - no SLAVE responses");
+                // Console.println("CAN MASTER: Suspended transmission - no SLAVE responses");
                 return;
             }
         }
@@ -3660,7 +3713,7 @@ void handleCANMasterCommunication() {
         // 새로운 전송 사이클 시작
         memset(canSlaveResponseReceived, false, sizeof(canSlaveResponseReceived));
         
-        // Serial.printf("\n=== CAN MASTER: Starting cycle (interval: %lums) ===\n", 
+        // Console.printf("\n=== CAN MASTER: Starting cycle (interval: %lums) ===\n", 
         //              currentTime - lastCANMasterSend);
         sendCANMasterData();
         canMasterTransmitting = true;
@@ -3672,7 +3725,7 @@ void handleCANMasterCommunication() {
     if (currentTime - lastDebugTime >= 5000) {
         if (!canMasterTransmitting) {
             unsigned long timeToNext = canMasterInterval - (currentTime - lastCANMasterSend);
-            // Serial.printf("CAN MASTER: Next TX in %lu ms (suspended: %s)\n", 
+            // Console.printf("CAN MASTER: Next TX in %lu ms (suspended: %s)\n", 
             //              timeToNext, canMasterSuspended ? "YES" : "NO");
         }
         lastDebugTime = currentTime;
@@ -3691,7 +3744,7 @@ void sendCANMasterData() {
     // 다중 CAN 메시지로 전송
     canPacketManager.sendPacketAsMultipleCANMessages(masterId, &sensorPacket);
     
-    // Serial.printf("CAN MASTER: Data transmitted (ID: 0x%03X)\n", masterId);
+    // Console.printf("CAN MASTER: Data transmitted (ID: 0x%03X)\n", masterId);
 }
 
 // CAN MASTER 수신 함수 (SLAVE 데이터 수신)
@@ -3699,13 +3752,13 @@ bool handleCANMasterReceive() {
     bool receivedAnyResponse = false;
     
     if (canService.hasMessage()) {
-        // Serial.print("R");  // MASTER에서 수신 표시
+        // Console.print("R");  // MASTER에서 수신 표시
         
         uint32_t receivedId = canService.getLastMessageId();
         uint8_t* data = canService.getLastMessageData();
         int dataLength = canService.getLastMessageLength();
         
-        // Serial.printf("\nCAN MASTER RX: ID=0x%03X, Len=%d\n", receivedId, dataLength);
+        // Console.printf("\nCAN MASTER RX: ID=0x%03X, Len=%d\n", receivedId, dataLength);
         
         // SLAVE 데이터 ID 범위: 각 SLAVE는 9개 메시지만 전송 (0x200~0x208, 0x300~0x308, ...)
         if (receivedId >= 0x200 && receivedId <= 0x1F08) {  // SLAVE 16까지: 0x200 + 15*0x100 + 8 = 0x1F08
@@ -3724,7 +3777,7 @@ bool handleCANMasterReceive() {
                     // 해당 Slave 보드의 응답 상태 업데이트
                     canSlaveResponseReceived[slaveIndex] = true;
                     
-                    // Serial.printf("CAN MASTER: Valid SLAVE %d message (ID: 0x%03X, msg: %d)\n", 
+                    // Console.printf("CAN MASTER: Valid SLAVE %d message (ID: 0x%03X, msg: %d)\n", 
                     //              boardId, receivedId, messageIndex);
                     
                     // 첫 번째 메시지인 경우 새로운 패킷 시작
@@ -3749,7 +3802,7 @@ bool handleCANMasterReceive() {
                             // 헤더 정보 저장
                             memcpy(&slaveData[slaveIndex], data, min(dataLength, (int)sizeof(CANSensorPacket_t)));
                             
-                            // Serial.printf("  SLAVE %d: Starting new packet (msg 1/%d) - Previous valid data preserved\n", boardId, CAN_MESSAGE_COUNT);
+                            // Console.printf("  SLAVE %d: Starting new packet (msg 1/%d) - Previous valid data preserved\n", boardId, CAN_MESSAGE_COUNT);
                         }
                     } else {
                         // 추가 메시지들을 패킷에 재조립
@@ -3765,16 +3818,16 @@ bool handleCANMasterReceive() {
                                 int copyLength = min(dataLength, (int)(sizeof(CANSensorPacket_t) - dataOffset));
                                 memcpy(&packetPtr[dataOffset], data, copyLength);
                                 
-                                // Serial.printf("  SLAVE %d: Message %d/%d received\n", boardId, packetMessageCount[slaveIndex], CAN_MESSAGE_COUNT);
+                                // Console.printf("  SLAVE %d: Message %d/%d received\n", boardId, packetMessageCount[slaveIndex], CAN_MESSAGE_COUNT);
                                 
                                 // 마지막 메시지인 경우 완성도 확인
                                 if (messageIndex == (CAN_MESSAGE_COUNT - 1)) {
                                     if (isPacketComplete(slaveIndex)) {
                                         slaveDataValid[slaveIndex] = true;
                                         slaveDataUpdateTime[slaveIndex] = millis();
-                                        // Serial.printf("  SLAVE %d: Packet COMPLETE (%d/%d messages) - MQTT ready\n", boardId, CAN_MESSAGE_COUNT, CAN_MESSAGE_COUNT);
+                                        // Console.printf("  SLAVE %d: Packet COMPLETE (%d/%d messages) - MQTT ready\n", boardId, CAN_MESSAGE_COUNT, CAN_MESSAGE_COUNT);
                                     } else {
-                                        // Serial.printf("  SLAVE %d: Packet INCOMPLETE (%d/%d messages) - resetting\n", 
+                                        // Console.printf("  SLAVE %d: Packet INCOMPLETE (%d/%d messages) - resetting\n", 
                                         //              boardId, packetMessageCount[slaveIndex], CAN_MESSAGE_COUNT);
                                         resetSlavePacket(slaveIndex);
                                     }
@@ -3782,22 +3835,22 @@ bool handleCANMasterReceive() {
                             }
                         } else if (packetMessageReceived[slaveIndex][messageIndex]) {
                             // 중복 메시지 수신
-                            Serial.printf("  SLAVE %d: Duplicate message %d ignored\n", boardId, messageIndex);
+                            Console.printf("  SLAVE %d: Duplicate message %d ignored\n", boardId, messageIndex);
                         }
                     }
                 }
             } else {
-                // Serial.printf("CAN MASTER: Invalid SLAVE message index (Board=%d, msg=%d > 8)\n", boardId, messageIndex);
+                // Console.printf("CAN MASTER: Invalid SLAVE message index (Board=%d, msg=%d > 8)\n", boardId, messageIndex);
             }
         } else {
-            // Serial.printf("CAN MASTER: Non-SLAVE ID=0x%03X (expected: 0x200-0x1F08)\n", receivedId);
+            // Console.printf("CAN MASTER: Non-SLAVE ID=0x%03X (expected: 0x200-0x1F08)\n", receivedId);
         }
     } else {
         // 주기적으로 수신 대기 상태 표시
         static unsigned long lastNoMsgTime = 0;
         unsigned long currentTime = millis();
         if (currentTime - lastNoMsgTime >= 2000) {  // 2초마다
-            // Serial.print("~");  // MASTER 수신 대기 중
+            // Console.print("~");  // MASTER 수신 대기 중
             lastNoMsgTime = currentTime;
         }
     }

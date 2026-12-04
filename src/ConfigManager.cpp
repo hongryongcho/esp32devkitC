@@ -18,6 +18,22 @@ void ConfigManager::load() {
   EEPROM.begin(sizeof(WiFiConfig));
   EEPROM.get(EEPROM_START, config);
   config.bootCount++;
+  // MQTT transport fields: 0xFF when the board never stored them. Port 443 = the wss broker
+  // (Cloudflare), anything else stays plain TCP as before.
+  if (config.mqttTransport < MQTT_TRANSPORT_TCP || config.mqttTransport > MQTT_TRANSPORT_WSS) {
+    config.mqttTransport = (config.mqttPort == 443) ? MQTT_TRANSPORT_WSS : MQTT_TRANSPORT_TCP;
+  }
+  if (config.mqttVersion != MQTT_PROTO_LEVEL_3_1 && config.mqttVersion != MQTT_PROTO_LEVEL_3_1_1) {
+    config.mqttVersion = MQTT_PROTO_LEVEL_3_1_1;
+  }
+  if (memchr(config.mqttPath, '\0', sizeof(config.mqttPath)) == nullptr ||
+      (config.mqttPath[0] != '\0' && config.mqttPath[0] != '/')) {
+    config.mqttPath[0] = '\0';
+  }
+  if ((config.mqttTransport == MQTT_TRANSPORT_WS || config.mqttTransport == MQTT_TRANSPORT_WSS) &&
+      config.mqttPath[0] == '\0') {
+    strncpy(config.mqttPath, DEFAULT_MQTT_PATH, sizeof(config.mqttPath) - 1);
+  }
   if (config.mqttPort <= 0 || config.mqttPort > 65535) {
     config.mqttPort = 1883;
   }
@@ -344,4 +360,16 @@ bool ConfigManager::setRecipeField(uint8_t recipeIndex, uint8_t fieldId, int32_t
   recipeStorage.recipes[recipeIndex] = temp;
   saveRecipeProfiles();
   return true;
+}
+
+void ConfigManager::applyMqttDefaults() {
+  memset(config.mqttServer, 0, sizeof(config.mqttServer));
+  strncpy(config.mqttServer, DEFAULT_MQTT_HOST, sizeof(config.mqttServer) - 1);
+  config.mqttTransport = DEFAULT_MQTT_TRANSPORT;
+  config.mqttPort = DEFAULT_MQTT_PORT;
+  memset(config.mqttPath, 0, sizeof(config.mqttPath));
+  strncpy(config.mqttPath, DEFAULT_MQTT_PATH, sizeof(config.mqttPath) - 1);
+  config.mqttVersion = DEFAULT_MQTT_VERSION;
+  memset(config.mqttId, 0, sizeof(config.mqttId));
+  memset(config.mqttPass, 0, sizeof(config.mqttPass));
 }

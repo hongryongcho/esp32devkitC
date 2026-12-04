@@ -35,7 +35,27 @@ struct WiFiConfig {
   float tempLimitLow[4];  // mode별 low limit
   float tempLimitHigh[4]; // mode별 high limit
   uint16_t pelletFeedDurationSec; // 펠릿 투입 시간(초)
+  // ---- MQTT transport. Appended at the end so existing EEPROM images keep their layout
+  // (same place as in the later firmware, so a board that already stored a wss broker keeps it).
+  uint8_t mqttTransport;  // MqttTransport
+  uint8_t mqttVersion;    // MQTT protocol level: 3 = 3.1, 4 = 3.1.1
+  char mqttPath[48];      // WebSocket path (ws/wss), e.g. "/mqtt-ws"
 };
+
+enum MqttTransport : uint8_t {
+  MQTT_TRANSPORT_TCP = 1,   // mqtt://   (PubSubClient)
+  MQTT_TRANSPORT_TLS = 2,   // mqtts://  (esp-mqtt)
+  MQTT_TRANSPORT_WS = 3,    // ws://     (esp-mqtt)
+  MQTT_TRANSPORT_WSS = 4,   // wss://    (esp-mqtt, CA bundle verification)
+};
+static const uint8_t MQTT_PROTO_LEVEL_3_1 = 3;
+static const uint8_t MQTT_PROTO_LEVEL_3_1_1 = 4;
+// Factory broker (cfg.net.set "mqtt_defaults", monitor "기본값")
+static const char* const DEFAULT_MQTT_HOST = "mqtt.batagota.com";
+static const uint8_t DEFAULT_MQTT_TRANSPORT = MQTT_TRANSPORT_WSS;
+static const int DEFAULT_MQTT_PORT = 443;
+static const char* const DEFAULT_MQTT_PATH = "/mqtt-ws";
+static const uint8_t DEFAULT_MQTT_VERSION = MQTT_PROTO_LEVEL_3_1_1;
 
 static const uint8_t RECIPE_PROFILE_VERSION = 1;
 static const uint8_t MAX_RECIPE_PROFILES = 8;
@@ -137,6 +157,7 @@ class ConfigManager {
 public:
   void load();
   void save();
+  void applyMqttDefaults();   // factory broker settings (DEFAULT_MQTT_*), user/pass cleared
   bool hasValidWiFiConfig();
   WiFiConfig& getConfig();
   uint8_t getOperationMode() const;

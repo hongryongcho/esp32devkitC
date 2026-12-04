@@ -1,3 +1,4 @@
+#include "Console.h"
 #include "WiFiManager.h"
 #include "ConfigManager.h"
 #include <WiFi.h>
@@ -175,8 +176,8 @@ void handleSave() {
 void WiFiManager::startAPMode() {
   WiFi.softAP(AP_SSID, AP_PASS);
   IPAddress IP = WiFi.softAPIP();
-  Serial.print("AP IP address: ");
-  Serial.println(IP);
+  Console.print("AP IP address: ");
+  Console.println(IP);
   server.on("/", handleRoot);
   server.on("/save", handleSave);
   server.on("/rescan", handleRescan);
@@ -189,24 +190,24 @@ void WiFiManager::startAPMode() {
 bool WiFiManager::connectToWiFi() {
   String ssid_Msg = configManager.getConfig().ssid;
   String pass_Msg = configManager.getConfig().password;
-  Serial.println("Attempting WiFi connection...");
-  Serial.println("SSID :" + ssid_Msg);
-  // Serial.println("PASSWD :" + pass_Msg); // 보안상 비밀번호는 출력하지 않는 것이 좋습니다.
+  Console.println("Attempting WiFi connection...");
+  Console.println("SSID :" + ssid_Msg);
+  // Console.println("PASSWD :" + pass_Msg); // 보안상 비밀번호는 출력하지 않는 것이 좋습니다.
   WiFi.begin(configManager.getConfig().ssid, configManager.getConfig().password);
   int connectAttempts = 0;
   while (WiFi.status() != WL_CONNECTED && connectAttempts < WIFI_CONNECT_MAX_ATTEMPTS) {
     delay(WIFI_CONNECT_RETRY_INTERVAL_MS);
-    Serial.print(".");
+    Console.print(".");
     connectAttempts++;
   }
   if (WiFi.status() != WL_CONNECTED) {
-    Serial.printf("\n[NET-FAIL] WiFi connect timeout after %d ms\n",
+    Console.printf("\n[NET-FAIL] WiFi connect timeout after %d ms\n",
                   WIFI_CONNECT_MAX_ATTEMPTS * WIFI_CONNECT_RETRY_INTERVAL_MS);
-    Serial.println("\n[NET-FAIL] WiFi connection failed. Continue boot without reboot.");
+    Console.println("\n[NET-FAIL] WiFi connection failed. Continue boot without reboot.");
     return false;
   }
-  Serial.println("\nWiFi connected successfully.");
-  Serial.print("Device IP Address: ");
-  Serial.println(WiFi.localIP());
+  Console.println("\nWiFi connected successfully.");
+  Console.print("Device IP Address: ");
+  Console.println(WiFi.localIP());
   return true;
 }

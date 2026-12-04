@@ -136,6 +136,8 @@ stateDiagram-v2
 
 ### 5.4 안전 출력 정책 (TCA9534 리셋 비연동 대응)
 
+> **2026-12-04 정정:** I/O 보드의 0x20/0x21/0x22는 TCA9534가 아니라 **PCF8574**다 (fw 2.2.0 드라이버 수정). PCF8574는 레지스터가 없어 보낸 바이트가 그대로 출력이 되므로, 이 문서의 Configuration 레지스터(0xFF) 기록·레지스터 읽기 계획은 그대로 적용하면 안 된다. 전원 투입 시 PCF8574 포트는 HIGH(약한 풀업)로 시작한다.
+
 TCA9534는 ESP32 리셋과 연동되지 않으며(사용자 확인), 전원 차단 시에만 초기화된다. 전원 투입 시 모든 포트는 입력(Configuration=0xFF)으로 시작한다 [사실, 데이터시트 재확인 권장].
 
 | 계층 | 대책 | 막는 상황 |
@@ -234,7 +236,7 @@ TCA9534는 ESP32 리셋과 연동되지 않으며(사용자 확인), 전원 차�
 | `ping` / `ping.r` | PC↔보드 | ✔ | ✔ | | 생존 확인, 잠금 유지 |
 | `bootmode.set` | PC→보드 | ✔ | ✔ | | `{"mode":"SIM"\|"NORMAL"}` → 안전 재부팅 |
 | `sim.board_id.set` | PC→보드 | ✘ | ✔ | | `{"id":0..15}` → 안전 재부팅 |
-| `stream` | PC→보드 | ✔ (Serial만) | ✔ | | `{"in":true,"out":true,"sys":true}` 구독 on/off |
+| `stream` | PC→보드 | ✔ (Serial만) | ✔ | | `{"in":true,"out":true,"sys":true,"status":true}` 구독 on/off. `status` = 기존 디버그 JSON(1초) on/off |
 | `cfg.rate.get/set` | PC→보드 | ✔ | ✔ | | `{"in_ms":333,"out_ms":1000}`, `"save":true`면 NVS |
 | `cfg.tc.get/set` | PC→보드 | ✔ | ✔ | | `{"scan_ms":1000,"avg_n":5}` (한 바퀴 최소 500ms, 이동평균 1~16탭), `"save":true`면 NVS |
 | `cfg.uart.set` | PC→보드 | ✔ | ✔ | Serial 전용 | `{"baud":921600}` → NVS 저장, 재부팅 후 적용 |

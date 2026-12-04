@@ -1,3 +1,4 @@
+#include "Console.h"
 #include "batagota.h"
 #include <cstdio>
 #include <algorithm>
@@ -68,7 +69,7 @@ void Batagota::init()
     uint32_t profileErr = modeProfileStore.begin();
     modeProfileStoreReady = (profileErr == 0U);
     if (!modeProfileStoreReady) {
-        Serial.printf("[MODE-PROFILE] begin failed, code=0x%08lX\n", (unsigned long)profileErr);
+        Console.printf("[MODE-PROFILE] begin failed, code=0x%08lX\n", (unsigned long)profileErr);
     }
 
     // Initialize External ADC channels (8 channels)
@@ -112,7 +113,7 @@ void Batagota::init()
     lastSensorUpdateMs = millis();
 
     if (ensureActiveModeProfileLoaded() != 0U) {
-        Serial.println("[MODE-PROFILE] fallback to default profile");
+        Console.println("[MODE-PROFILE] fallback to default profile");
     }
 }
 
@@ -586,6 +587,69 @@ const char* Batagota::getThermocoupleChannelName(ThermocoupleChannel channel) co
 // State Machine Implementation
 // ============================================================================
 
+const char* Batagota::skipCurrentStage(uint16_t& fromState, uint16_t& toState)
+{
+    fromState = currentState;
+    uint16_t next = 0;
+    switch (currentState) {
+        case (uint16_t)FireSubState::IGNITION:
+        case (uint16_t)FireSubState::FIRING:
+        case (uint16_t)FireSubState::STABILIZE:
+        case (uint16_t)FireSubState::RUNNING:
+        case (uint16_t)FireSubState::ALARM:
+            // Ignition counted as done, but nothing burns: leave the ignitor OFF with no pending
+            // command so autoControlIgnitor() does not try to keep / rekindle a flame in HEAT.
+            algoRuntime.ignitorState = IgnitorState::OFF;
+            algoRuntime.ignitorTurnOnCommand = false;
+            algoRuntime.ignitorTurnOffCommand = false;
+            algoRuntime.pelletFeedFlag = false;
+            setRelayChannel(RelayOutputChannel::AC_RLY_IGNITOR, 0);
+            next = (uint16_t)HeatSubState::RAMP_UP;
+            break;
+        case (uint16_t)HeatSubState::RAMP_UP:
+        case (uint16_t)HeatSubState::STABILIZE:
+        case (uint16_t)HeatSubState::MAINTAIN:
+        case (uint16_t)HeatSubState::ALARM:
+            setRelayChannel(RelayOutputChannel::AC_RLY_HEATER_1, 0);   // as when the ramp target is reached
+            setRelayChannel(RelayOutputChannel::AC_RLY_HEATER_2, 0);
+            next = (uint16_t)CookSubState::START;
+            break;
+        case (uint16_t)CookSubState::START:
+        case (uint16_t)CookSubState::IN_PROGRESS:
+            setRelayChannel(RelayOutputChannel::AC_RLY_HEATER_1, 0);   // as when cook time is over
+            setRelayChannel(RelayOutputChannel::AC_RLY_HEATER_2, 0);
+            stopCookSprayOutput();
+            next = (uint16_t)CookSubState::COMPLETE;
+            break;
+        case (uint16_t)CookSubState::HOLD:
+            clearAllOutputsToLow();                                     // as when hold time is over
+            stopCookSprayOutput();
+            next = (uint16_t)IdleSubState::WAIT;
+            break;
+        case (uint16_t)RapSubState::START:
+        case (uint16_t)RapSubState::RUNNING:
+            setRelayChannel(RelayOutputChannel::AC_RLY_HEATER_1, 0);
+            setRelayChannel(RelayOutputChannel::AC_RLY_HEATER_2, 0);
+            next = (uint16_t)RapSubState::COMPLETE;
+            break;
+        case (uint16_t)DrySubState::START:
+        case (uint16_t)DrySubState::RUNNING:
+            setRelayChannel(RelayOutputChannel::AC_RLY_HEATER_1, 0);
+            setRelayChannel(RelayOutputChannel::AC_RLY_HEATER_2, 0);
+            next = (uint16_t)DrySubState::COMPLETE;
+            break;
+        default: {
+            const uint16_t main = (currentState / 1000U) * 1000U;
+            return main == (uint16_t)MainState::OIL ? "NOT_SUPPORTED" : "NOT_RUNNING";
+        }
+    }
+    setState(next);
+    toState = next;
+    Console.printf("[RUN] stage skipped by operator (test): %u -> %u, %s\n",
+                   (unsigned)fromState, (unsigned)toState, getStateNameStr());
+    return nullptr;
+}
+
 void Batagota::stateInit()
 {
     // State Machine 초기화
@@ -636,7 +700,7 @@ void Batagota::stateInit()
 
     lastSensorUpdateMs = millis();
     if (ensureActiveModeProfileLoaded() != 0U) {
-        Serial.println("[MODE-PROFILE] stateInit load failed, using defaults");
+        Console.println("[MODE-PROFILE] stateInit load failed, using defaults");
     }
 }
 
@@ -957,10 +1021,10 @@ bool Batagota::executeSetCommand(const UartCommand& cmd)
         if (currentState == (uint16_t)IdleSubState::WAIT ||
             currentState == (uint16_t)IdleSubState::MONITOR) {
             setState((uint16_t)IdleSubState::SHUTDOWN);
-            Serial.println("[UART-CMD] set state -> IDLE_SHUTDOWN");
+            Console.println("[UART-CMD] set state -> IDLE_SHUTDOWN");
             return true;
         }
-        Serial.printf("[UART-CMD] set target 2 ignored at state=%u\n", currentState);
+        Console.printf("[UART-CMD] set target 2 ignored at state=%u\n", currentState);
         return false;
     }
 
@@ -968,10 +1032,10 @@ bool Batagota::executeSetCommand(const UartCommand& cmd)
     if (cmd.args[0] == 3) {
         if (currentState == (uint16_t)IdleSubState::SHUTDOWN) {
             setState((uint16_t)IdleSubState::MONITOR);
-            Serial.println("[UART-CMD] set state -> IDLE_MONITOR");
+            Console.println("[UART-CMD] set state -> IDLE_MONITOR");
             return true;
         }
-        Serial.printf("[UART-CMD] set target 3 ignored at state=%u\n", currentState);
+        Console.printf("[UART-CMD] set target 3 ignored at state=%u\n", currentState);
         return false;
     }
 
@@ -979,17 +1043,17 @@ bool Batagota::executeSetCommand(const UartCommand& cmd)
     if (cmd.args[0] == 4) {
         if (currentState == (uint16_t)IdleSubState::SHUTDOWN) {
             setState((uint16_t)IdleSubState::WAIT);
-            Serial.println("[UART-CMD] set state -> IDLE_WAIT");
+            Console.println("[UART-CMD] set state -> IDLE_WAIT");
             return true;
         }
-        Serial.printf("[UART-CMD] set target 4 ignored at state=%u\n", currentState);
+        Console.printf("[UART-CMD] set target 4 ignored at state=%u\n", currentState);
         return false;
     }
 
     // set target 15: state UART log print flag control
     if (cmd.args[0] == 15) {
         setStateUartLogEnabled(cmd.args[1] != 0);
-        Serial.printf("[UART-CMD] set flag(state_uart_log)=%d, rsv=%ld\n",
+        Console.printf("[UART-CMD] set flag(state_uart_log)=%d, rsv=%ld\n",
                       algoRuntime.stateUartLogEnabled ? 1 : 0,
                       (long)cmd.args[2]);
         return true;
@@ -998,12 +1062,12 @@ bool Batagota::executeSetCommand(const UartCommand& cmd)
     // set target 16: HMI JSON stream ON/OFF  (ba+set=16,1,0 = ON / ba+set=16,0,0 = OFF)
     if (cmd.args[0] == 16) {
         setDebugJsonPrintEnabled(cmd.args[1] != 0);
-        Serial.printf("[UART-CMD] set flag(hmi_json)=%d\n",
+        Console.printf("[UART-CMD] set flag(hmi_json)=%d\n",
                       algoRuntime.debugJsonPrintEnabled ? 1 : 0);
         return true;
     }
 
-    Serial.printf("[UART-CMD] Unknown set target: %ld\n", (long)cmd.args[0]);
+    Console.printf("[UART-CMD] Unknown set target: %ld\n", (long)cmd.args[0]);
     return false;
 }
 
@@ -1027,7 +1091,7 @@ bool Batagota::executeRunCommand(const UartCommand& cmd)
         const int32_t recipeArg = cmd.args[1];
         const uint8_t recipeCount = configManager.getRecipeCount();
         if (recipeArg < 0 || recipeArg >= (int32_t)recipeCount) {
-            Serial.printf("[UART-CMD] Invalid recipe index: %ld (valid: 0~%u)\n",
+            Console.printf("[UART-CMD] Invalid recipe index: %ld (valid: 0~%u)\n",
                           (long)recipeArg,
                           (unsigned)(recipeCount == 0 ? 0 : (recipeCount - 1)));
             return false;
@@ -1037,95 +1101,95 @@ bool Batagota::executeRunCommand(const UartCommand& cmd)
         configManager.setOperationMode(recipeNo);
         const RecipeStageProfile& recipe = configManager.getRecipeProfile(recipeNo);
 
-        Serial.print("{\"recipe_no\":");
-        Serial.print((unsigned)recipeNo);
-        Serial.print(",\"stages\":[");
+        Console.print("{\"recipe_no\":");
+        Console.print((unsigned)recipeNo);
+        Console.print(",\"stages\":[");
 
-        Serial.print("{\"stage_no\":0");
-        Serial.print(",\"fuel_type\":");
-        Serial.print(recipe.fuel_type);
-        Serial.print(",\"smoke_enable\":");
-        Serial.print(recipe.ignition.smoke_enable);
-        Serial.print(",\"ignite_t1\":");
-        Serial.print(recipe.ignition.ignite_t1);
-        Serial.print(",\"ignite_t2\":");
-        Serial.print(recipe.ignition.ignite_t2);
-        Serial.print(",\"pump_condition\":");
-        Serial.print(recipe.ignition.pump_condition);
-        Serial.print(",\"pump_power\":");
-        Serial.print(recipe.ignition.pump_power);
-        Serial.print(",\"reignite_t1\":");
-        Serial.print(recipe.ignition.reignite_t1);
-        Serial.print(",\"reignite_t2\":");
-        Serial.print(recipe.ignition.reignite_t2);
-        Serial.print(",\"pump_on_sec\":");
-        Serial.print(recipe.ignition.pump_on_sec);
-        Serial.print(",\"pump_off_sec\":");
-        Serial.print(recipe.ignition.pump_off_sec);
-        Serial.print("},");
+        Console.print("{\"stage_no\":0");
+        Console.print(",\"fuel_type\":");
+        Console.print(recipe.fuel_type);
+        Console.print(",\"smoke_enable\":");
+        Console.print(recipe.ignition.smoke_enable);
+        Console.print(",\"ignite_t1\":");
+        Console.print(recipe.ignition.ignite_t1);
+        Console.print(",\"ignite_t2\":");
+        Console.print(recipe.ignition.ignite_t2);
+        Console.print(",\"pump_condition\":");
+        Console.print(recipe.ignition.pump_condition);
+        Console.print(",\"pump_power\":");
+        Console.print(recipe.ignition.pump_power);
+        Console.print(",\"reignite_t1\":");
+        Console.print(recipe.ignition.reignite_t1);
+        Console.print(",\"reignite_t2\":");
+        Console.print(recipe.ignition.reignite_t2);
+        Console.print(",\"pump_on_sec\":");
+        Console.print(recipe.ignition.pump_on_sec);
+        Console.print(",\"pump_off_sec\":");
+        Console.print(recipe.ignition.pump_off_sec);
+        Console.print("},");
 
-        Serial.print("{\"stage_no\":1");
-        Serial.print(",\"cook_minutes\":");
-        Serial.print(recipe.cooking.cook_minutes);
-        Serial.print(",\"oven_min\":");
-        Serial.print(recipe.cooking.oven_min);
-        Serial.print(",\"oven_max\":");
-        Serial.print(recipe.cooking.oven_max);
-        Serial.print(",\"oven_error_pct\":");
-        Serial.print(recipe.cooking.oven_error_pct);
-        Serial.print(",\"heater_on_sec\":");
-        Serial.print(recipe.cooking.heater_on_sec);
-        Serial.print(",\"heater_off_sec\":");
-        Serial.print(recipe.cooking.heater_off_sec);
-        Serial.print(",\"fan_on_sec\":");
-        Serial.print(recipe.cooking.fan_on_sec);
-        Serial.print(",\"fan_off_sec\":");
-        Serial.print(recipe.cooking.fan_off_sec);
-        Serial.print(",\"spray_time_sec\":");
-        Serial.print(recipe.cooking.spray_time_sec);
-        Serial.print(",\"spray_power\":");
-        Serial.print(recipe.cooking.spray_power);
-        Serial.print("},");
+        Console.print("{\"stage_no\":1");
+        Console.print(",\"cook_minutes\":");
+        Console.print(recipe.cooking.cook_minutes);
+        Console.print(",\"oven_min\":");
+        Console.print(recipe.cooking.oven_min);
+        Console.print(",\"oven_max\":");
+        Console.print(recipe.cooking.oven_max);
+        Console.print(",\"oven_error_pct\":");
+        Console.print(recipe.cooking.oven_error_pct);
+        Console.print(",\"heater_on_sec\":");
+        Console.print(recipe.cooking.heater_on_sec);
+        Console.print(",\"heater_off_sec\":");
+        Console.print(recipe.cooking.heater_off_sec);
+        Console.print(",\"fan_on_sec\":");
+        Console.print(recipe.cooking.fan_on_sec);
+        Console.print(",\"fan_off_sec\":");
+        Console.print(recipe.cooking.fan_off_sec);
+        Console.print(",\"spray_time_sec\":");
+        Console.print(recipe.cooking.spray_time_sec);
+        Console.print(",\"spray_power\":");
+        Console.print(recipe.cooking.spray_power);
+        Console.print("},");
 
-        Serial.print("{\"stage_no\":2");
-        Serial.print(",\"dry_minutes\":");
-        Serial.print(recipe.drying.dry_minutes);
-        Serial.print(",\"oven_min\":");
-        Serial.print(recipe.drying.oven_min);
-        Serial.print(",\"oven_max\":");
-        Serial.print(recipe.drying.oven_max);
-        Serial.print(",\"oven_error_pct\":");
-        Serial.print(recipe.drying.oven_error_pct);
-        Serial.print(",\"heater_on_sec\":");
-        Serial.print(recipe.drying.heater_on_sec);
-        Serial.print(",\"heater_off_sec\":");
-        Serial.print(recipe.drying.heater_off_sec);
-        Serial.print("},");
+        Console.print("{\"stage_no\":2");
+        Console.print(",\"dry_minutes\":");
+        Console.print(recipe.drying.dry_minutes);
+        Console.print(",\"oven_min\":");
+        Console.print(recipe.drying.oven_min);
+        Console.print(",\"oven_max\":");
+        Console.print(recipe.drying.oven_max);
+        Console.print(",\"oven_error_pct\":");
+        Console.print(recipe.drying.oven_error_pct);
+        Console.print(",\"heater_on_sec\":");
+        Console.print(recipe.drying.heater_on_sec);
+        Console.print(",\"heater_off_sec\":");
+        Console.print(recipe.drying.heater_off_sec);
+        Console.print("},");
 
-        Serial.print("{\"stage_no\":3");
-        Serial.print(",\"hold_minutes\":");
-        Serial.print(recipe.holding.hold_minutes);
-        Serial.print(",\"oven_min\":");
-        Serial.print(recipe.holding.oven_min);
-        Serial.print(",\"oven_max\":");
-        Serial.print(recipe.holding.oven_max);
-        Serial.print(",\"oven_error_pct\":");
-        Serial.print(recipe.holding.oven_error_pct);
-        Serial.print(",\"heater_on_sec\":");
-        Serial.print(recipe.holding.heater_on_sec);
-        Serial.print(",\"heater_off_sec\":");
-        Serial.print(recipe.holding.heater_off_sec);
-        Serial.println("}]}");
+        Console.print("{\"stage_no\":3");
+        Console.print(",\"hold_minutes\":");
+        Console.print(recipe.holding.hold_minutes);
+        Console.print(",\"oven_min\":");
+        Console.print(recipe.holding.oven_min);
+        Console.print(",\"oven_max\":");
+        Console.print(recipe.holding.oven_max);
+        Console.print(",\"oven_error_pct\":");
+        Console.print(recipe.holding.oven_error_pct);
+        Console.print(",\"heater_on_sec\":");
+        Console.print(recipe.holding.heater_on_sec);
+        Console.print(",\"heater_off_sec\":");
+        Console.print(recipe.holding.heater_off_sec);
+        Console.println("}]}");
 
-        Serial.printf("[UART-CMD] run(recipe-select) -> recipe=%u\n", (unsigned)recipeNo);
+        Console.printf("[UART-CMD] run(recipe-select) -> recipe=%u\n", (unsigned)recipeNo);
 
         // smoke_enable=1이면 FIRE 점화 시퀀스로, 0이면 COOK으로 바로 진입
         if (recipe.ignition.smoke_enable != 0) {
             setState((uint16_t)FireSubState::IGNITION);
-            Serial.println("[UART-CMD] Auto-transition to FIRE_IGNITION (smoke_enable=1)");
+            Console.println("[UART-CMD] Auto-transition to FIRE_IGNITION (smoke_enable=1)");
         } else {
             setState((uint16_t)HeatSubState::RAMP_UP);
-            Serial.println("[UART-CMD] Auto-transition to HEAT_RAMP_UP (smoke_enable=0)");
+            Console.println("[UART-CMD] Auto-transition to HEAT_RAMP_UP (smoke_enable=0)");
         }
         algoRuntime.bypassTcOverMaxSafetyOnce = true;
         return true;
@@ -1172,7 +1236,7 @@ bool Batagota::executeRunCommand(const UartCommand& cmd)
             targetName = "OIL_PREHEAT";
             break;
         default:
-            Serial.printf("[UART-CMD] Unknown run target: %ld, hour=%ld, minute=%ld\n",
+            Console.printf("[UART-CMD] Unknown run target: %ld, hour=%ld, minute=%ld\n",
                           (long)cmd.args[0],
                           (long)algoRuntime.runCommandReservedArg1,
                           (long)algoRuntime.runCommandReservedArg2);
@@ -1211,12 +1275,12 @@ bool Batagota::executeRunCommand(const UartCommand& cmd)
                             nowMs);
 
     if (supportsInPlaceTimeAdjust && currentMainState == targetMainState) {
-        Serial.printf("[UART-CMD] run(time-adjust) -> %s, hour=%ld, minute=%ld\n",
+        Console.printf("[UART-CMD] run(time-adjust) -> %s, hour=%ld, minute=%ld\n",
                       targetName,
                       (long)algoRuntime.runCommandReservedArg1,
                       (long)algoRuntime.runCommandReservedArg2);
     } else {
-        Serial.printf("[UART-CMD] run -> %s, hour=%ld, minute=%ld\n",
+        Console.printf("[UART-CMD] run -> %s, hour=%ld, minute=%ld\n",
                       targetName,
                       (long)algoRuntime.runCommandReservedArg1,
                       (long)algoRuntime.runCommandReservedArg2);
@@ -1610,12 +1674,13 @@ void Batagota::autoControlSmokeDensity(unsigned long nowMs)
     const float smokeDensityAdc0 = getExternalADCValue(ExternalADCInputChannel::EXT_ADC_0);
 
     // Hysteresis avoids rapid ON/OFF chattering near threshold.
+    // HEATER_2 is NOT driven here: autoControl() runs after the stage handlers, so with a low smoke
+    // reading this forced HEATER_2 OFF every cycle (HEAT/COOK heated with HEATER_1 only), and a high
+    // reading would have switched the heater on in any state, even IDLE.
     if (smokeDensityAdc0 >= SMOKE_DENSITY_ON_THRESHOLD_V) {
         setFETChannel(FETOutputChannel::FET_FAN_SMOGE, 1);
-        setRelayChannel(RelayOutputChannel::AC_RLY_HEATER_2, 1);
     } else if (smokeDensityAdc0 <= SMOKE_DENSITY_OFF_THRESHOLD_V) {
         setFETChannel(FETOutputChannel::FET_FAN_SMOGE, 0);
-        setRelayChannel(RelayOutputChannel::AC_RLY_HEATER_2, 0);
     }
 }
 
@@ -1737,6 +1802,17 @@ uint32_t Batagota::stateUpdate(int* fetStatus, int* relayStatus, int* ledStatus,
         driveIntDacSnapshot[_i] = (intDacData != NULL) ? intDacData[_i] : 0.0f;
     }
     driveExtDacData = extDacData;
+
+    // Manual output hold lease ran out without a refresh (monitor closed / forgotten after a test):
+    // end it and, still in IDLE_WAIT, switch relays and FETs off (DACs return to the algorithm below).
+    if (manualHoldUntilMs != 0 && manualOutputHoldRemainMs() == 0) {
+        manualHoldUntilMs = 0;
+        if (currentState == (uint16_t)IdleSubState::WAIT) {
+            clearRelayAll();
+            clearFETAll();
+        }
+        Console.println("[MANUAL] output hold expired (no refresh): algorithm control, relays/FETs OFF");
+    }
     // Snapshot ext_dac values for the same reason.
     for (uint8_t _i = 0; _i < MAX_EXT_DAC_CHANNELS; _i++) {
         driveExtDacSnapshot[_i] = (extDacData != NULL) ? extDacData[_i] : 0;
@@ -1840,10 +1916,12 @@ uint32_t Batagota::stateUpdate(int* fetStatus, int* relayStatus, int* ledStatus,
     }
 
     const uint16_t controlledMainState = (currentState / 1000) * 1000;
-    applyStateDrivenExternalDacOutputs(controlledMainState, now);
+    if (!isManualOutputHoldEffective()) {
+        applyStateDrivenExternalDacOutputs(controlledMainState, now);
 
-    // Apply time-based auto control before returning outputs.
-    autoControl();
+        // Apply time-based auto control before returning outputs.
+        autoControl();
+    }
 
     const uint16_t nextMainState = (currentState / 1000) * 1000;
     if (nextMainState != lastAnnouncedMainState) {
@@ -1871,6 +1949,46 @@ bool Batagota::consumePendingBuzzerCommand(uint8_t& count, uint8_t& id)
     return true;
 }
 
+void Batagota::setManualOutputHold(bool on, uint32_t leaseMs)
+{
+    const bool was = isManualOutputHold();
+    if (on && leaseMs > 0) {
+        unsigned long until = millis() + leaseMs;
+        manualHoldUntilMs = (until == 0) ? 1 : until;
+    } else {
+        manualHoldUntilMs = 0;
+    }
+    if (was && !isManualOutputHold() && currentState == (uint16_t)IdleSubState::WAIT) {
+        // Released by the monitor: same as an expired lease, test outputs must not stay on.
+        clearRelayAll();
+        clearFETAll();
+        Console.println("[MANUAL] output hold released: relays/FETs OFF");
+    }
+    if (was != isManualOutputHold()) {
+        Console.printf("[MANUAL] output hold %s (lease %lu s, %s)\n", was ? "OFF" : "ON",
+                       (unsigned long)(leaseMs / 1000UL),
+                       currentState == (uint16_t)IdleSubState::WAIT ? "IDLE_WAIT: F/W output control stopped"
+                                                                    : "not IDLE_WAIT: applies in IDLE_WAIT only");
+    }
+}
+
+bool Batagota::isManualOutputHold() const
+{
+    return manualOutputHoldRemainMs() > 0;
+}
+
+bool Batagota::isManualOutputHoldEffective() const
+{
+    return currentState == (uint16_t)IdleSubState::WAIT && isManualOutputHold();
+}
+
+uint32_t Batagota::manualOutputHoldRemainMs() const
+{
+    if (manualHoldUntilMs == 0) return 0;
+    const long left = (long)(manualHoldUntilMs - millis());     // wrap-safe
+    return left > 0 ? (uint32_t)left : 0;
+}
+
 void Batagota::setState(uint16_t newState)
 {
     if (currentState != newState) {
@@ -1880,6 +1998,10 @@ void Batagota::setState(uint16_t newState)
             algoRuntime.fireIgnitionSequenceStarted = false;
         }
 
+        if (newState != (uint16_t)IdleSubState::WAIT && manualHoldUntilMs != 0) {
+            manualHoldUntilMs = 0;           // manual output hold is for IDLE_WAIT only
+            Console.println("[MANUAL] output hold OFF (left IDLE_WAIT)");
+        }
         currentState = newState;
         stateEntryTime = millis();
         algoRuntime.stateTimeElapsed = 0;
@@ -1943,7 +2065,7 @@ void Batagota::printStateLogIfEnabled(const char* stateText) const
     // JSON debug log enabled 상태에서는 state text 로그를 억제한다.
     if (algoRuntime.stateUartLogEnabled && !algoRuntime.debugJsonPrintEnabled) {
         if (ErrorCode::isError(algoRuntime.lastErrorCode)) {
-            Serial.printf("%s err=0x%08lX module=%u source=%u number=%u(%s)\n",
+            Console.printf("%s err=0x%08lX module=%u source=%u number=%u(%s)\n",
                           stateText,
                           (unsigned long)algoRuntime.lastErrorCode,
                           (unsigned)ErrorCode::module(algoRuntime.lastErrorCode),
@@ -1952,7 +2074,7 @@ void Batagota::printStateLogIfEnabled(const char* stateText) const
                           ErrorCode::toString(ErrorCode::number(algoRuntime.lastErrorCode)));
             return;
         }
-        Serial.println(stateText);
+        Console.println(stateText);
     }
 }
 
@@ -2328,12 +2450,20 @@ void Batagota::processIdleWait()
 {
     // IDLE 진입/유지 중에는 점화 관련 상태를 항상 OFF로 유지한다.
     setIgnitorCommand(false);
-    algoRuntime.ignitorState = IgnitorState::OFF;
     algoRuntime.ignitorTurnOnCommand = false;
     algoRuntime.ignitorTurnOffCommand = false;
-    setRelayChannel(RelayOutputChannel::AC_RLY_IGNITOR, 0);
+    if (isManualOutputHoldEffective()) {
+        // Manual output hold (monitor): the IGNITOR relay keeps the value set by ba+set, and the
+        // ignitor state follows that relay so out.ig / 점화기 show what the hardware does.
+        const bool ssrOn = driveRelayStatus != NULL &&
+                           driveRelayStatus[(uint8_t)RelayOutputChannel::AC_RLY_IGNITOR] != 0;
+        algoRuntime.ignitorState = ssrOn ? IgnitorState::ON : IgnitorState::OFF;
+    } else {
+        algoRuntime.ignitorState = IgnitorState::OFF;
+        setRelayChannel(RelayOutputChannel::AC_RLY_IGNITOR, 0);
+    }
 
-    // Serial.println("[IDLE_WAIT] Waiting for command");
+    // Console.println("[IDLE_WAIT] Waiting for command");
     // Ready for command - no output
 }
 
@@ -2346,7 +2476,7 @@ void Batagota::processIdleMonitor()
     algoRuntime.ignitorTurnOffCommand = false;
     setRelayChannel(RelayOutputChannel::AC_RLY_IGNITOR, 0);
 
-    // Serial.println("[IDLE_MONITOR] Monitoring sensors");
+    // Console.println("[IDLE_MONITOR] Monitoring sensors");
     computeControlOutputs();
 }
 
@@ -2453,9 +2583,10 @@ void Batagota::processHeatRampUp()
     // 승온 목표: T3, T4가 oven_min(레시피) 이상 도달 시 HeatState 종료, CookState로 전이
     // T3: TC_FRONT_OVEN, T4: TC_BACK_OVEN (ThermocoupleChannel)
     // Heater: DC_RLY_VAL_AIR(5), DC_RLY_VAL_SMOG(6)
-    const int16_t t3 = driveThermocoupleData[(uint8_t)ThermocoupleChannel::TC_FRONT_OVEN];
-    const int16_t t4 = driveThermocoupleData[(uint8_t)ThermocoupleChannel::TC_BACK_OVEN];
-    const float oven_min = activeModeProfile.stages[0].targetTempC; // 예시: 첫 스테이지의 목표 온도 사용
+    const float t3 = driveThermocoupleData[(uint8_t)ThermocoupleChannel::TC_FRONT_OVEN] / 10.0f;  // deci-°C -> °C (recipe temps are °C)
+    const float t4 = driveThermocoupleData[(uint8_t)ThermocoupleChannel::TC_BACK_OVEN] / 10.0f;  // deci-°C -> °C (recipe temps are °C)
+    // Ramp target = the recipe's cooking oven_min (HEAT always continues into COOK).
+    const float oven_min = (float)configManager.getActiveRecipeProfile().cooking.oven_min;
 
     // RAMP에서도 점화 제어는 autoControlIgnitor()가 상태 기반으로 관리한다.
     setRelayChannel(RelayOutputChannel::AC_RLY_AIRPUMP, 1);
@@ -2519,7 +2650,7 @@ void Batagota::processCookInProgress()
     const uint32_t cook_ms = (uint32_t)recipe.cooking.cook_minutes * 60UL * 1000UL;
 
     // T3(Front Oven) 온도
-    const int16_t t3 = driveThermocoupleData[(uint8_t)ThermocoupleChannel::TC_FRONT_OVEN];
+    const float t3 = driveThermocoupleData[(uint8_t)ThermocoupleChannel::TC_FRONT_OVEN] / 10.0f;  // deci-°C -> °C (recipe temps are °C)
 
     // 히터 제어: oven_min 미만이면 ON, oven_max 초과면 OFF, 사이면 중심값에 맞춰 ON/OFF
     if (t3 < oven_min) {
@@ -2571,7 +2702,7 @@ void Batagota::processCookHold()
     const uint32_t holdMs = (uint32_t)recipe.holding.hold_minutes * 60UL * 1000UL;
 
     // T3(Front Oven) 온도
-    const int16_t t3 = driveThermocoupleData[(uint8_t)ThermocoupleChannel::TC_FRONT_OVEN];
+    const float t3 = driveThermocoupleData[(uint8_t)ThermocoupleChannel::TC_FRONT_OVEN] / 10.0f;  // deci-°C -> °C (recipe temps are °C)
 
     // HOLD 단계는 holding 온도 범위를 유지한다.
     if (t3 < oven_min) {
@@ -2650,7 +2781,7 @@ void Batagota::processRapRunning()
     const float oven_center = (oven_min + oven_max) / 2.0f;
     const uint32_t rapMs = (uint32_t)recipe.holding.hold_minutes * 60UL * 1000UL;
 
-    const int16_t t3 = driveThermocoupleData[(uint8_t)ThermocoupleChannel::TC_FRONT_OVEN];
+    const float t3 = driveThermocoupleData[(uint8_t)ThermocoupleChannel::TC_FRONT_OVEN] / 10.0f;  // deci-°C -> °C (recipe temps are °C)
 
     if (t3 < oven_min) {
         setRelayChannel(RelayOutputChannel::AC_RLY_HEATER_1, 1);
@@ -2708,7 +2839,7 @@ void Batagota::processDryRunning()
     const float oven_center = (oven_min + oven_max) / 2.0f;
     const uint32_t dryMs = (uint32_t)recipe.drying.dry_minutes * 60UL * 1000UL;
 
-    const int16_t t3 = driveThermocoupleData[(uint8_t)ThermocoupleChannel::TC_FRONT_OVEN];
+    const float t3 = driveThermocoupleData[(uint8_t)ThermocoupleChannel::TC_FRONT_OVEN] / 10.0f;  // deci-°C -> °C (recipe temps are °C)
 
     if (t3 < oven_min) {
         setRelayChannel(RelayOutputChannel::AC_RLY_HEATER_1, 1);
@@ -2844,180 +2975,180 @@ void Batagota::printDebugJSON(int* fetStatus, int* relayStatus, int* ledStatus, 
         strcpy(rtcTime, "Time_Not_Synced");
     }
 
-    Serial.print("{\"state\":");
-    Serial.print(currentState);
-    Serial.print(",\"name\":\"");
-    Serial.print(getStateNameStr());
-    Serial.print("\",\"time\":");
-    Serial.print(algoRuntime.stateTimeInSeconds);
-    Serial.print(",\"rtc_time\":\"");
-    Serial.print(rtcTime);
-    Serial.print("\"");
+    Console.print("{\"state\":");
+    Console.print(currentState);
+    Console.print(",\"name\":\"");
+    Console.print(getStateNameStr());
+    Console.print("\",\"time\":");
+    Console.print(algoRuntime.stateTimeInSeconds);
+    Console.print(",\"rtc_time\":\"");
+    Console.print(rtcTime);
+    Console.print("\"");
 
-    Serial.print(",\"ig_st\":");
-    Serial.print((uint8_t)algoRuntime.ignitorState);
-    Serial.print(",\"ig_nm\":\"");
-    Serial.print(ignitorStateName);
-    Serial.print("\"");
-    Serial.print(",\"ig_on\":");
-    Serial.print(algoRuntime.ignitorTurnOnCommand ? 1 : 0);
-    Serial.print(",\"ig_off\":");
-    Serial.print(algoRuntime.ignitorTurnOffCommand ? 1 : 0);
-    Serial.print(",\"ig_t1\":");
-    Serial.print(recipe.ignition.ignite_t1);
-    Serial.print(",\"ig_t2\":");
-    Serial.print(recipe.ignition.ignite_t2);
+    Console.print(",\"ig_st\":");
+    Console.print((uint8_t)algoRuntime.ignitorState);
+    Console.print(",\"ig_nm\":\"");
+    Console.print(ignitorStateName);
+    Console.print("\"");
+    Console.print(",\"ig_on\":");
+    Console.print(algoRuntime.ignitorTurnOnCommand ? 1 : 0);
+    Console.print(",\"ig_off\":");
+    Console.print(algoRuntime.ignitorTurnOffCommand ? 1 : 0);
+    Console.print(",\"ig_t1\":");
+    Console.print(recipe.ignition.ignite_t1);
+    Console.print(",\"ig_t2\":");
+    Console.print(recipe.ignition.ignite_t2);
 
-    Serial.print(",\"adc\":[");
+    Console.print(",\"adc\":[");
     for (int i = 0; i < 8; i++) {
-        Serial.print(extADCChannels[i].value, 2);
-        if (i < 7) Serial.print(",");
+        Console.print(extADCChannels[i].value, 2);
+        if (i < 7) Console.print(",");
     }
-    Serial.print("]");
+    Console.print("]");
 
-    Serial.print(",\"temp\":[");
+    Console.print(",\"temp\":[");
     for (int i = 0; i < tempCount; i++) {
-        Serial.print(tempChannels[i].currentValue, 2);
-        if (i < tempCount - 1) Serial.print(",");
+        Console.print(tempChannels[i].currentValue, 2);
+        if (i < tempCount - 1) Console.print(",");
     }
-    Serial.print("]");
+    Console.print("]");
 
-    Serial.print(",\"int_dac\":[");
+    Console.print(",\"int_dac\":[");
     for (int i = 0; i < MAX_INT_DAC_CHANNELS; i++) {
-        Serial.print(driveIntDacSnapshot[i], 2);
-        if (i < MAX_INT_DAC_CHANNELS - 1) Serial.print(",");
+        Console.print(driveIntDacSnapshot[i], 2);
+        if (i < MAX_INT_DAC_CHANNELS - 1) Console.print(",");
     }
-    Serial.print("]");
+    Console.print("]");
 
-    Serial.print(",\"ext_dac\":[");
+    Console.print(",\"ext_dac\":[");
     for (int i = 0; i < MAX_EXT_DAC_CHANNELS; i++) {
-        Serial.print(driveExtDacSnapshot[i]);
-        if (i < MAX_EXT_DAC_CHANNELS - 1) Serial.print(",");
+        Console.print(driveExtDacSnapshot[i]);
+        if (i < MAX_EXT_DAC_CHANNELS - 1) Console.print(",");
     }
-    Serial.print("]");
+    Console.print("]");
 
-    Serial.print(",\"fet\":[");
+    Console.print(",\"fet\":[");
     for (int i = 0; i < 8; i++) {
-        Serial.print(driveFetSnapshot[i] ? 1 : 0);
-        if (i < 7) Serial.print(",");
+        Console.print(driveFetSnapshot[i] ? 1 : 0);
+        if (i < 7) Console.print(",");
     }
-    Serial.print("]");
+    Console.print("]");
 
-    Serial.print(",\"relay\":[");
+    Console.print(",\"relay\":[");
     for (int i = 0; i < 8; i++) {
-        Serial.print(driveRelaySnapshot[i] ? 1 : 0);
-        if (i < 7) Serial.print(",");
+        Console.print(driveRelaySnapshot[i] ? 1 : 0);
+        if (i < 7) Console.print(",");
     }
-    Serial.print("]");
+    Console.print("]");
 
-    Serial.print(",\"led\":[");
+    Console.print(",\"led\":[");
     for (int i = 0; i < 4; i++) {
-        Serial.print(driveLedSnapshot[i] ? 1 : 0);
-        if (i < 3) Serial.print(",");
+        Console.print(driveLedSnapshot[i] ? 1 : 0);
+        if (i < 3) Console.print(",");
     }
-    Serial.print("]");
+    Console.print("]");
 
-    Serial.print(",\"gpo\":[");
+    Console.print(",\"gpo\":[");
     for (int i = 0; i < 2; i++) {
-        Serial.print((gpoStatus != NULL && gpoStatus[i]) ? 1 : 0);
-        if (i < 1) Serial.print(",");
+        Console.print((gpoStatus != NULL && gpoStatus[i]) ? 1 : 0);
+        if (i < 1) Console.print(",");
     }
-    Serial.print("]");
+    Console.print("]");
 
-    Serial.print(",\"gpi\":[");
+    Console.print(",\"gpi\":[");
     for (int i = 0; i < 2; i++) {
-        Serial.print((gpiStatus != NULL && gpiStatus[i]) ? 1 : 0);
-        if (i < 1) Serial.print(",");
+        Console.print((gpiStatus != NULL && gpiStatus[i]) ? 1 : 0);
+        if (i < 1) Console.print(",");
     }
-    Serial.print("]");
+    Console.print("]");
 
     // Error history (first 4 events only, persisted until clear command)
-    Serial.print(",\"err_hist_count\":");
-    Serial.print(errorHistoryCount);
+    Console.print(",\"err_hist_count\":");
+    Console.print(errorHistoryCount);
 
-    Serial.print(",\"err_hist_state\":[");
+    Console.print(",\"err_hist_state\":[");
     for (uint8_t i = 0; i < MAX_ERROR_HISTORY; i++) {
         uint16_t stateCode = 0;
         if (i < errorHistoryCount) {
             stateCode = (uint16_t)(errorHistory[i] & 0xFFFF);
         }
-        Serial.print(stateCode);
-        if (i < MAX_ERROR_HISTORY - 1) Serial.print(",");
+        Console.print(stateCode);
+        if (i < MAX_ERROR_HISTORY - 1) Console.print(",");
     }
-    Serial.print("]");
+    Console.print("]");
 
-    Serial.print(",\"err_hist_channel\":[");
+    Console.print(",\"err_hist_channel\":[");
     for (uint8_t i = 0; i < MAX_ERROR_HISTORY; i++) {
         uint16_t channelCode = ERROR_NO_CHANNEL;
         if (i < errorHistoryCount) {
             channelCode = (uint16_t)(errorHistory[i] >> 16);
         }
-        Serial.print(channelCode);
-        if (i < MAX_ERROR_HISTORY - 1) Serial.print(",");
+        Console.print(channelCode);
+        if (i < MAX_ERROR_HISTORY - 1) Console.print(",");
     }
-    Serial.print("]");
+    Console.print("]");
 
     // Parsed error history for unified ErrorCode format.
-    Serial.print(",\"err_hist_module\":[");
+    Console.print(",\"err_hist_module\":[");
     for (uint8_t i = 0; i < MAX_ERROR_HISTORY; i++) {
         uint8_t moduleCode = 0;
         if (i < errorHistoryCount) {
             moduleCode = ErrorCode::module(errorHistory[i]);
         }
-        Serial.print(moduleCode);
-        if (i < MAX_ERROR_HISTORY - 1) Serial.print(",");
+        Console.print(moduleCode);
+        if (i < MAX_ERROR_HISTORY - 1) Console.print(",");
     }
-    Serial.print("]");
+    Console.print("]");
 
-    Serial.print(",\"err_hist_source\":[");
+    Console.print(",\"err_hist_source\":[");
     for (uint8_t i = 0; i < MAX_ERROR_HISTORY; i++) {
         uint8_t sourceCode = 0;
         if (i < errorHistoryCount) {
             sourceCode = ErrorCode::source(errorHistory[i]);
         }
-        Serial.print(sourceCode);
-        if (i < MAX_ERROR_HISTORY - 1) Serial.print(",");
+        Console.print(sourceCode);
+        if (i < MAX_ERROR_HISTORY - 1) Console.print(",");
     }
-    Serial.print("]");
+    Console.print("]");
 
-    Serial.print(",\"err_hist_number\":[");
+    Console.print(",\"err_hist_number\":[");
     for (uint8_t i = 0; i < MAX_ERROR_HISTORY; i++) {
         uint16_t numberCode = 0;
         if (i < errorHistoryCount) {
             numberCode = ErrorCode::number(errorHistory[i]);
         }
-        Serial.print(numberCode);
-        if (i < MAX_ERROR_HISTORY - 1) Serial.print(",");
+        Console.print(numberCode);
+        if (i < MAX_ERROR_HISTORY - 1) Console.print(",");
     }
-    Serial.print("]");
+    Console.print("]");
 
-    // Serial.print(",\"run_arg1\":");
-    // Serial.print(algoRuntime.runCommandReservedArg1);
-    // Serial.print(",\"run_arg2\":");
-    // Serial.print(algoRuntime.runCommandReservedArg2);
+    // Console.print(",\"run_arg1\":");
+    // Console.print(algoRuntime.runCommandReservedArg1);
+    // Console.print(",\"run_arg2\":");
+    // Console.print(algoRuntime.runCommandReservedArg2);
 
-    Serial.print(",\"err_code\":");
-    Serial.print((unsigned long)algoRuntime.lastErrorCode);
-    Serial.print(",\"err_module\":");
-    Serial.print(errModule);
-    Serial.print(",\"err_source\":");
-    Serial.print(errSource);
-    Serial.print(",\"err_number\":");
-    Serial.print(errNumber);
-    Serial.print(",\"err_name\":\"");
-    Serial.print(ErrorCode::toString(errNumber));
-    Serial.print("\"");
+    Console.print(",\"err_code\":");
+    Console.print((unsigned long)algoRuntime.lastErrorCode);
+    Console.print(",\"err_module\":");
+    Console.print(errModule);
+    Console.print(",\"err_source\":");
+    Console.print(errSource);
+    Console.print(",\"err_number\":");
+    Console.print(errNumber);
+    Console.print(",\"err_name\":\"");
+    Console.print(ErrorCode::toString(errNumber));
+    Console.print("\"");
 
-    Serial.print(",\"tc\":[");
+    Console.print(",\"tc\":[");
     for (int i = 0; i < TC_CHANNEL_COUNT; i++) {
         if (thermocoupleData != NULL) {
-            Serial.print(thermocoupleData[i] / 10.0, 1);
+            Console.print(thermocoupleData[i] / 10.0, 1);
         } else {
-            Serial.print(0.0, 1);
+            Console.print(0.0, 1);
         }
-        if (i < (TC_CHANNEL_COUNT - 1)) Serial.print(",");
+        if (i < (TC_CHANNEL_COUNT - 1)) Console.print(",");
     }
-    Serial.print("]");
+    Console.print("]");
 
     // --- Cook/Rap/Dry 상태에서 remain, end 필드 추가 ---
     uint16_t mainState = (currentState / 1000) * 1000;
@@ -3066,15 +3197,15 @@ void Batagota::printDebugJSON(int* fetStatus, int* relayStatus, int* ledStatus, 
         }
 
         // 남은 시간 (분)
-        Serial.print(",\"remain\":");
-        Serial.print(remainSec / 60);
-        Serial.print(",\"end\":\"");
-        Serial.print(endTimeStr);
-        Serial.print("\"");
+        Console.print(",\"remain\":");
+        Console.print(remainSec / 60);
+        Console.print(",\"end\":\"");
+        Console.print(endTimeStr);
+        Console.print("\"");
     } else {
         // COOK/RAP/DRY 외 상태: 0 표시
-        Serial.print(",\"remain\":0");
-        Serial.print(",\"end\":\"\"");
+        Console.print(",\"remain\":0");
+        Console.print(",\"end\":\"\"");
     }
-        Serial.println("}");
+        Console.println("}");
 }

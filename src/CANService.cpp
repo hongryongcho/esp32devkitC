@@ -1,3 +1,4 @@
+#include "Console.h"
 #include "CANService.h"
 #include "driver/twai.h"
 
@@ -29,19 +30,19 @@ bool CANService::init(long baudrate) {
         t_config.sjw = 3;
         t_config.triple_sampling = false;
     } else {
-        Serial.println("Unsupported CAN baudrate");
+        Console.println("Unsupported CAN baudrate");
         return false;
     }
 
     if (twai_driver_install(&g_config, &t_config, &f_config) == ESP_OK) {
-        Serial.println("CAN driver installed");
+        Console.println("CAN driver installed");
         if (twai_start() == ESP_OK) {
-            Serial.println("CAN started");
+            Console.println("CAN started");
             return true;
         }
     }
 
-    Serial.println("CAN init failed");
+    Console.println("CAN init failed");
     return false;
 }
 
@@ -53,7 +54,7 @@ void CANService::sendTestData() {
     // txIndex = 0;
     // sendCount++;
     // sending = true;
-    Serial.println("CANService: Test data transmission disabled for production use");
+    Console.println("CANService: Test data transmission disabled for production use");
 }
 
 void CANService::loop() {
@@ -65,7 +66,7 @@ void CANService::loop() {
     twai_message_t rxMsg;
     if (twai_receive(&rxMsg, 0) == ESP_OK) {
         // 메시지 수신됨 표시
-        // Serial.print("+");  // CANService에서 메시지 감지
+        // Console.print("+");  // CANService에서 메시지 감지
         
         // 새 메시지 수신됨
         lastRxId = rxMsg.identifier;
@@ -75,7 +76,7 @@ void CANService::loop() {
         }
         hasNewMessage = true;
         // CAN 메시지 수신 로그 제거됨
-        // Serial.printf("\nCANService: ID=0x%03X, Len=%d\n", lastRxId, lastRxLength);
+        // Console.printf("\nCANService: ID=0x%03X, Len=%d\n", lastRxId, lastRxLength);
         
         // Interrupt 콜백 호출 (설정된 경우)
         if (rxInterruptCallback != nullptr) {
@@ -86,7 +87,7 @@ void CANService::loop() {
         static unsigned long lastStatusTime = 0;
         unsigned long currentTime = millis();
         if (currentTime - lastStatusTime >= 1000) {
-            // Serial.print("o");  // CAN 상태 정상 (메시지 없음)
+            // Console.print("o");  // CAN 상태 정상 (메시지 없음)
             lastStatusTime = currentTime;
         }
     }
@@ -108,10 +109,10 @@ bool CANService::sendMessage(uint32_t id, uint8_t* data, uint8_t length) {
     
     esp_err_t err = twai_transmit(&msg, pdMS_TO_TICKS(100));
     if (err == ESP_OK) {
-        // Serial.printf("CAN TX: ID=0x%03X, Len=%d\n", id, length);
+        // Console.printf("CAN TX: ID=0x%03X, Len=%d\n", id, length);
         return true;
     } else {
-        Serial.printf("CAN TX failed: ID=0x%03X, Error=%d\n", id, err);
+        Console.printf("CAN TX failed: ID=0x%03X, Error=%d\n", id, err);
         return false;
     }
 }

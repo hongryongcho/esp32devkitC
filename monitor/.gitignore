@@ -1,0 +1,9 @@
+.venv/
+logs/
+__pycache__/
+*.pyc
+config/
+
+# Local settings with credentials (WiFi / MQTT passwords) and machine-specific shortcuts
+net_config.json
+*.lnk

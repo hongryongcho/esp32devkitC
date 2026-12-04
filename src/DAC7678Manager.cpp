@@ -1,3 +1,4 @@
+#include "Console.h"
 #include "DAC7678Manager.h"
 #include <Wire.h>
 #include "IOBoard.h"
@@ -10,7 +11,7 @@ void DAC7678Manager::init() {
     lastUpdateTime = 0;
     
     // DAC7678 초기화 확인
-    // Serial.println("DAC7678 초기화 시작...");
+    // Console.println("DAC7678 초기화 시작...");
     
     // 모든 채널을 0으로 초기화
     for (uint8_t ch = 0; ch < 8; ch++) {
@@ -18,7 +19,7 @@ void DAC7678Manager::init() {
         delay(10);  // 채널 초기화 간 10ms 대기
     }
     
-    // Serial.println("DAC7678 초기화 완료 - 모든 채널 0V로 설정");
+    // Console.println("DAC7678 초기화 완료 - 모든 채널 0V로 설정");
 }
 void DAC7678Manager::updateOutputs() {
   static unsigned long lastLogTime = 0;
@@ -28,7 +29,7 @@ void DAC7678Manager::updateOutputs() {
   bool shouldLog = (currentTime - lastLogTime >= LOG_INTERVAL);
   
   if (shouldLog) {
-    // Serial.print("DAC7678 Update: ");
+    // Console.print("DAC7678 Update: ");
     lastLogTime = currentTime;
   }
   
@@ -55,20 +56,20 @@ void DAC7678Manager::updateOutputs() {
         // 1초마다 로그 출력
         if (shouldLog) {
           // uint16_t dacValue = map(currentValue, 0, 500, 0, 4095);
-          // Serial.printf("CH%d:%d->%d ", channel, 
+          // Console.printf("CH%d:%d->%d ", channel, 
           //               ioBoard.dac7678_target[channel], currentValue);
         }
       } else {
         // 에러 발생 시에만 즉시 출력 (재시도 없이 에러 코드 확인)
         Wire.beginTransmission(DAC7678_ADDRESS);
         uint8_t error = Wire.endTransmission();
-        Serial.printf("DAC7678 I2C Error CH%d: %d\n", channel, error);
+        Console.printf("DAC7678 I2C Error CH%d: %d\n", channel, error);
       }
     }
   }
   
   if (shouldLog && anyChannelUpdated) {
-    // Serial.println();
+    // Console.println();
   }
 }
 bool DAC7678Manager::writeDAC(uint8_t channel, int value) {

@@ -393,12 +393,22 @@ public:
     uint32_t getRemainingSecondsForDisplay() const; // UART remain과 동일 계산(초)
     uint8_t getIgnitorStateCode() const;       // Ignitor 상태 코드 조회
     const char* getIgnitorStateName() const;   // Ignitor 상태 이름 조회
+    uint32_t getLastErrorCode() const { return algoRuntime.lastErrorCode; }  // out.err
     bool getIgnitorTurnOnCommand() const;      // Ignitor ON 명령 플래그 조회
     bool getIgnitorTurnOffCommand() const;     // Ignitor OFF 명령 플래그 조회
     void setStateUartLogEnabled(bool enabled); // 1초 state UART 로그 출력 on/off
     bool isStateUartLogEnabled() const;        // 1초 state UART 로그 출력 상태 조회
     void setDebugJsonPrintEnabled(bool enabled); // debug JSON UART 로그 출력 on/off
     bool isDebugJsonPrintEnabled() const;        // debug JSON UART 로그 출력 상태 조회
+    // Manual output hold (monitor "출력 수동 제어"): while active and the state is IDLE_WAIT the
+    // algorithm does not write any output (relay/FET/DAC), so values set by ba+set stay as set.
+    // Lease based: the monitor refreshes it (every 3 min); without a refresh it ends after leaseMs
+    // (default 5 min). Expiry or release (hold:false) in IDLE_WAIT switches relays/FETs OFF
+    // (forgotten test outputs). Leaving IDLE_WAIT also ends it. Runtime only (not saved).
+    void setManualOutputHold(bool on, uint32_t leaseMs);
+    bool isManualOutputHold() const;             // requested and lease not expired
+    bool isManualOutputHoldEffective() const;    // ... and currently in IDLE_WAIT
+    uint32_t manualOutputHoldRemainMs() const;
     bool consumePendingBuzzerCommand(uint8_t& count, uint8_t& id); // 상태 변화 기반 buzzer 명령 소비
     void clearErrorHistory();                   // Error history clear
     uint8_t getErrorHistoryCount() const;       // 저장된 Error 개수
@@ -418,6 +428,12 @@ public:
     };
 
     bool handleUartCommandLine(const char* line);
+
+    // Test aid (monitor "단계 넘기기", protocol run.skip): end the current waiting stage as if its
+    // condition had been met (ignition stable, ramp temperature reached, stage time over), so a
+    // run can be walked through without heaters. Returns nullptr on success (fromState / toState
+    // set), else an error code: "NOT_RUNNING" (IDLE/START/RESET/*_COMPLETE), "NOT_SUPPORTED" (OIL).
+    const char* skipCurrentStage(uint16_t& fromState, uint16_t& toState);
 
 private:
     struct AlgorithmRuntime {
@@ -477,6 +493,7 @@ private:
     uint16_t airFanCycleMainState = 0;
     unsigned long cookSprayCycleStartMs = 0;
     unsigned long cookSprayOnStartMs = 0;
+    unsigned long manualHoldUntilMs = 0;     // 0: no manual output hold (see setManualOutputHold)
     bool cookSprayActive = false;
 
     uint32_t buildStateErrorCode(uint16_t channel) const;

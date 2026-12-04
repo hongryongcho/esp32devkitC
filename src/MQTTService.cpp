@@ -3,8 +3,16 @@
 #include "ConfigManager.h"
 #include "main.h"
 #include "batagota.h"
+#include "Console.h"
+
+void handleConsoleInput(const String& payload);   // BOPDrv .ino
 #include <WiFi.h>
 #include <PubSubClient.h>
+
+#include "esp_crt_bundle.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/queue.h"
+#include "mqtt_client.h"
 
 // CAN 센서 패킷 구조체 정의 (main.h와 동일하게)
 #pragma pack(push, 1)
@@ -112,23 +120,175 @@ void callback(char* topic, byte* payload, unsigned int length) {
     message += (char)payload[i];
   }
   
-  if (topicStr == configManager.getConfig().mqttSubTopic) {
+  if (topicStr == consoleInTopic()) {
+    // Console/In: monitor command line (ba+... or {"v":1,...}), processed like a Serial line
+    handleConsoleInput(message);
+  } else if (topicStr == configManager.getConfig().mqttSubTopic) {
     // Log 토픽 메시지 처리
     handleLogTopic(message);
   } else if (topicStr == configManager.getConfig().mqttCMDTopic) {
     // Cmd 토픽 메시지 처리
     handleCmdTopic(message);
   } else {
-    Serial.println("[MQTT] Unknown topic: " + topicStr);
+    Console.println("[MQTT] Unknown topic: " + topicStr);
   }
 
 }
 
 
 
+// ---------------------------------------------------------------- esp-mqtt path (wss etc.)
+namespace {
+
+struct EspRxMsg {
+  String topic;
+  String data;
+};
+constexpr int kRxQueueLen = 8;
+
+const char* transportScheme(uint8_t t) {
+  switch (t) {
+    case MQTT_TRANSPORT_TLS: return "mqtts";
+    case MQTT_TRANSPORT_WS: return "ws";
+    case MQTT_TRANSPORT_WSS: return "wss";
+    default: return "mqtt";
+  }
+}
+
+void espEventHandler(void* arg, esp_event_base_t, int32_t eventId, void* eventData) {
+  static_cast<MQTTService*>(arg)->onEspEvent(eventId, eventData);
+}
+
+}  // namespace
+
+bool MQTTService::beginEsp(const char* clientId, const char* username, const char* password) {
+  const WiFiConfig& c = configManager.getConfig();
+  esp_mqtt_client_config_t cfg = {};
+  cfg.broker.address.hostname = c.mqttServer;
+  cfg.broker.address.port = (uint32_t)c.mqttPort;
+  switch (c.mqttTransport) {
+    case MQTT_TRANSPORT_TLS: cfg.broker.address.transport = MQTT_TRANSPORT_OVER_SSL; break;
+    case MQTT_TRANSPORT_WS: cfg.broker.address.transport = MQTT_TRANSPORT_OVER_WS; break;
+    case MQTT_TRANSPORT_WSS: cfg.broker.address.transport = MQTT_TRANSPORT_OVER_WSS; break;
+    default: cfg.broker.address.transport = MQTT_TRANSPORT_OVER_TCP; break;
+  }
+  if (c.mqttTransport == MQTT_TRANSPORT_WS || c.mqttTransport == MQTT_TRANSPORT_WSS) {
+    cfg.broker.address.path = c.mqttPath[0] ? c.mqttPath : "/";
+  }
+  if (c.mqttTransport == MQTT_TRANSPORT_TLS || c.mqttTransport == MQTT_TRANSPORT_WSS) {
+    cfg.broker.verification.crt_bundle_attach = esp_crt_bundle_attach;   // public CA bundle
+  }
+  cfg.session.protocol_ver = (c.mqttVersion == MQTT_PROTO_LEVEL_3_1) ? MQTT_PROTOCOL_V_3_1 : MQTT_PROTOCOL_V_3_1_1;
+  cfg.credentials.client_id = clientId;
+  cfg.credentials.username = (username && username[0]) ? username : nullptr;
+  cfg.credentials.authentication.password = (password && password[0]) ? password : nullptr;
+  cfg.buffer.size = BUFFER_SIZE;
+  cfg.buffer.out_size = BUFFER_SIZE;
+  cfg.network.reconnect_timeout_ms = 10000;
+
+  if (!rxQueue) {
+    rxQueue = xQueueCreate(kRxQueueLen, sizeof(EspRxMsg*));
+  }
+  esp_mqtt_client_handle_t h = esp_mqtt_client_init(&cfg);   // copies the config strings
+  if (!h) {
+    Console.println("[MQTT] esp-mqtt init failed");
+    return false;
+  }
+  esp_mqtt_client_register_event(h, MQTT_EVENT_ANY, espEventHandler, this);
+  if (esp_mqtt_client_start(h) != ESP_OK) {
+    Console.println("[MQTT] esp-mqtt start failed");
+    esp_mqtt_client_destroy(h);
+    return false;
+  }
+  espClient = h;
+  return true;   // connects asynchronously; esp-mqtt retries every 10 s by itself
+}
+
+void MQTTService::onEspEvent(int32_t eventId, void* eventData) {
+  auto* ev = static_cast<esp_mqtt_event_handle_t>(eventData);
+  const WiFiConfig& c = configManager.getConfig();
+  switch ((esp_mqtt_event_id_t)eventId) {
+    case MQTT_EVENT_CONNECTED:
+      espConnected = true;
+      connected = true;
+      Console.println("[MQTT] connected (esp-mqtt)");
+      if (c.mqttSubTopic[0]) {
+        esp_mqtt_client_subscribe(ev->client, c.mqttSubTopic, 0);
+        Console.printf("[MQTT] Subscribed to Log topic: %s\n", c.mqttSubTopic);
+      }
+      if (c.mqttCMDTopic[0]) {
+        esp_mqtt_client_subscribe(ev->client, c.mqttCMDTopic, 0);
+        Console.printf("[MQTT] Subscribed to Cmd topic: %s\n", c.mqttCMDTopic);
+      }
+      esp_mqtt_client_subscribe(ev->client, consoleInTopic().c_str(), 0);
+      Console.printf("[MQTT] Subscribed to Console topic: %s\n", consoleInTopic().c_str());
+      break;
+    case MQTT_EVENT_DISCONNECTED:
+      if (espConnected) Console.println("[MQTT] disconnected (esp-mqtt), retry in 10 s");
+      espConnected = false;
+      connected = false;
+      break;
+    case MQTT_EVENT_DATA: {
+      if (ev->current_data_offset == 0) {
+        rxTopic = String(ev->topic).substring(0, ev->topic_len);
+        rxData = "";
+      }
+      rxData.concat(ev->data, ev->data_len);
+      if (ev->current_data_offset + ev->data_len >= ev->total_data_len) {
+        auto* m = new EspRxMsg{rxTopic, rxData};
+        if (!rxQueue || xQueueSend((QueueHandle_t)rxQueue, &m, 0) != pdTRUE) {
+          delete m;   // queue full: drop (commands are small and rare)
+        }
+      }
+      break;
+    }
+    case MQTT_EVENT_ERROR:
+      if (ev->error_handle && ev->error_handle->error_type == MQTT_ERROR_TYPE_TCP_TRANSPORT) {
+        Console.printf("[MQTT] transport error: esp_tls=0x%x tls_stack=0x%x sock_errno=%d\n",
+                      ev->error_handle->esp_tls_last_esp_err, ev->error_handle->esp_tls_stack_err,
+                      ev->error_handle->esp_transport_sock_errno);
+      } else if (ev->error_handle && ev->error_handle->error_type == MQTT_ERROR_TYPE_CONNECTION_REFUSED) {
+        Console.printf("[MQTT] connection refused, code=%d\n", ev->error_handle->connect_return_code);
+      }
+      break;
+    default:
+      break;
+  }
+}
+
+bool MQTTService::publishLine(const char* topic, const String& payload) {
+  return started && isConnected() && publishRaw(topic, payload);
+}
+
+bool MQTTService::isConnected() const {
+  return useEsp ? (bool)espConnected : client.connected();
+}
+
+int MQTTService::bufferSize() const {
+  return useEsp ? BUFFER_SIZE : (int)client.getBufferSize();
+}
+
+bool MQTTService::publishRaw(const char* topic, const String& payload) {
+  if (useEsp) {
+    return esp_mqtt_client_publish((esp_mqtt_client_handle_t)espClient, topic, payload.c_str(),
+                                   (int)payload.length(), 0, 0) >= 0;
+  }
+  return client.publish(topic, payload.c_str());
+}
+
+// ---------------------------------------------------------------- common
 bool MQTTService::begin(const char* broker, int port, const char* clientId, const char* username, const char* password) {
-  Serial.printf("[MQTT] Initializing connection to %s:%d\n", broker, port);
-  Serial.printf("[MQTT] Client ID: %s, Username: %s\n", clientId, username);
+  const WiFiConfig& cfgw = configManager.getConfig();
+  useEsp = !(cfgw.mqttTransport == MQTT_TRANSPORT_TCP && cfgw.mqttVersion == MQTT_PROTO_LEVEL_3_1_1);
+  Console.printf("[MQTT] Initializing connection to %s://%s:%d%s (%s)\n", transportScheme(cfgw.mqttTransport),
+                broker, port,
+                (cfgw.mqttTransport == MQTT_TRANSPORT_WS || cfgw.mqttTransport == MQTT_TRANSPORT_WSS) ? cfgw.mqttPath : "",
+                useEsp ? "esp-mqtt" : "PubSubClient");
+  Console.printf("[MQTT] Client ID: %s, Username: %s\n", clientId, username);
+  started = true;
+  if (useEsp) {
+    return beginEsp(clientId, username, password);
+  }
   
   // PubSubClient 버퍼 크기 설정 (요청사항: 4KB)
   client.setBufferSize(4096);
@@ -139,27 +299,29 @@ bool MQTTService::begin(const char* broker, int port, const char* clientId, cons
 }
 
 bool MQTTService::connectAndSubscribe(const char* clientId, const char* username, const char* password) {
-  Serial.print("Attempting MQTT connection...");
+  Console.print("Attempting MQTT connection...");
 
   if (!client.connect(clientId, username, password)) {
-    Serial.print("failed, rc=");
-    Serial.print(client.state());
-    Serial.printf(" (%s)\n", getMQTTStateDescription(client.state()));
+    Console.print("failed, rc=");
+    Console.print(client.state());
+    Console.printf(" (%s)\n", getMQTTStateDescription(client.state()));
     connected = false;
     return false;
   }
 
-  Serial.println("connected");
+  Console.println("connected");
 
   // ConfigManager에서 설정된 Subscribe 토픽들을 등록
   if (strlen(configManager.getConfig().mqttSubTopic) > 0) {
     client.subscribe(configManager.getConfig().mqttSubTopic);
-    Serial.printf("[MQTT] Subscribed to Log topic: %s\n", configManager.getConfig().mqttSubTopic);
+    Console.printf("[MQTT] Subscribed to Log topic: %s\n", configManager.getConfig().mqttSubTopic);
   }
   if (strlen(configManager.getConfig().mqttCMDTopic) > 0) {
     client.subscribe(configManager.getConfig().mqttCMDTopic);
-    Serial.printf("[MQTT] Subscribed to Cmd topic: %s\n", configManager.getConfig().mqttCMDTopic);
+    Console.printf("[MQTT] Subscribed to Cmd topic: %s\n", configManager.getConfig().mqttCMDTopic);
   }
+  client.subscribe(consoleInTopic().c_str());
+  Console.printf("[MQTT] Subscribed to Console topic: %s\n", consoleInTopic().c_str());
 
   connected = true;
   reconnectCooldownMode = false;
@@ -176,10 +338,10 @@ void MQTTService::reconnect(const char* clientId, const char* username, const ch
       return;
     }
 
-    Serial.println("[MQTT] Cooldown reconnect attempt (1/min)");
+    Console.println("[MQTT] Cooldown reconnect attempt (1/min)");
     if (!connectAndSubscribe(clientId, username, password)) {
       nextReconnectAttemptMs = now + RECONNECT_COOLDOWN_MS;
-      Serial.println("[MQTT] Cooldown reconnect failed. Next attempt in 60 seconds.");
+      Console.println("[MQTT] Cooldown reconnect failed. Next attempt in 60 seconds.");
     }
     return;
   }
@@ -191,14 +353,14 @@ void MQTTService::reconnect(const char* clientId, const char* username, const ch
     }
 
     if (attempt < (MAX_RECONNECT_ATTEMPTS - 1)) {
-      Serial.println("[MQTT] Retry in 5 seconds...");
+      Console.println("[MQTT] Retry in 5 seconds...");
       delay(5000);
     }
   }
 
   reconnectCooldownMode = true;
   nextReconnectAttemptMs = now + RECONNECT_COOLDOWN_MS;
-  Serial.println("[MQTT] Reconnect failed 5 times. Entering cooldown mode (1 attempt/min).");
+  Console.println("[MQTT] Reconnect failed 5 times. Entering cooldown mode (1 attempt/min).");
 }
 
 void MQTTService::publish() {
@@ -450,7 +612,7 @@ void MQTTService::publish() {
     }
 
     if (slaveCount > 0) {
-      Serial.printf("[MQTT] Total valid SLAVES: %d\n", slaveCount);
+      Console.printf("[MQTT] Total valid SLAVES: %d\n", slaveCount);
     }
   }
   // LED[0]: CH1 (1초 자동 토글)
@@ -465,20 +627,20 @@ void MQTTService::publish() {
   
   // 토픽 검증
   if (!isValidMQTTTopic(publishTopic)) {
-    Serial.printf("[MQTT] Invalid topic format: %s\n", publishTopic);
+    Console.printf("[MQTT] Invalid topic format: %s\n", publishTopic);
     return;
   }
   
-  // Serial.printf("[MQTT] Publishing to: %s\n", publishTopic);
-  // Serial.printf("[MQTT] JSON: %s\n", json.c_str());
+  // Console.printf("[MQTT] Publishing to: %s\n", publishTopic);
+  // Console.printf("[MQTT] JSON: %s\n", json.c_str());
   
   // publish 시도 전에 연결 상태 재확인
-  if (!client.connected()) {
-    Serial.println("[MQTT] Client disconnected before publish!");
+  if (!isConnected()) {
+    Console.println("[MQTT] Client disconnected before publish!");
     return;
   }
 
-  const int mqttBufferSize = (int)client.getBufferSize();
+  const int mqttBufferSize = bufferSize();
   const int topicLen = (int)strlen(publishTopic);
   const int mqttProtocolOverhead = topicLen + 16;
   int safePayloadLimit = mqttBufferSize - mqttProtocolOverhead;
@@ -490,19 +652,19 @@ void MQTTService::publish() {
   }
 
   auto publishPayload = [&](const String& payload, const char* tag) -> bool {
-    bool ok = client.publish(publishTopic, payload.c_str());
+    bool ok = publishRaw(publishTopic, payload);
     if (!ok) {
-      Serial.print("Failed to publish MQTT message. State: ");
-      Serial.print(client.state());
-      Serial.printf(" (%s)\n", getMQTTStateDescription(client.state()));
-      Serial.printf("Topic: %s\n", publishTopic);
-      Serial.printf("Connected: %s\n", client.connected() ? "YES" : "NO");
-      Serial.printf("Payload tag: %s\n", tag);
-      Serial.printf("JSON length: %d bytes\n", payload.length());
-      Serial.printf("Safe payload limit: %d bytes\n", safePayloadLimit);
-      Serial.printf("Buffer size: %d bytes\n", mqttBufferSize);
+      Console.print("Failed to publish MQTT message. State: ");
+      Console.print(useEsp ? -1 : client.state());
+      Console.printf(" (%s)\n", useEsp ? "esp-mqtt" : getMQTTStateDescription(client.state()));
+      Console.printf("Topic: %s\n", publishTopic);
+      Console.printf("Connected: %s\n", isConnected() ? "YES" : "NO");
+      Console.printf("Payload tag: %s\n", tag);
+      Console.printf("JSON length: %d bytes\n", payload.length());
+      Console.printf("Safe payload limit: %d bytes\n", safePayloadLimit);
+      Console.printf("Buffer size: %d bytes\n", mqttBufferSize);
       if (payload.length() > safePayloadLimit) {
-        Serial.println("ERROR: MQTT payload is larger than safe limit!");
+        Console.println("ERROR: MQTT payload is larger than safe limit!");
       }
     }
     return ok;
@@ -512,7 +674,7 @@ void MQTTService::publish() {
   if (rSys.hw_bd_id_num != 0 || slaveCount == 0) {
     String singleJson = jsonBase + "}";
     if (singleJson.length() > safePayloadLimit) {
-      Serial.printf("[MQTT] WARN payload=%d exceeds safe limit=%d (no SLAVES)\n",
+      Console.printf("[MQTT] WARN payload=%d exceeds safe limit=%d (no SLAVES)\n",
                     singleJson.length(), safePayloadLimit);
     }
     publishPayload(singleJson, "single-no-slaves");
@@ -532,7 +694,7 @@ void MQTTService::publish() {
     return;
   }
 
-  Serial.printf("[MQTT] WARN payload=%d exceeds safe limit=%d, splitting SLAVES\n",
+  Console.printf("[MQTT] WARN payload=%d exceeds safe limit=%d, splitting SLAVES\n",
                 fullJson.length(), safePayloadLimit);
 
   String slaveBatches[16];
@@ -564,7 +726,7 @@ void MQTTService::publish() {
                            ", \"SLAVES_CHUNK\": 1, \"SLAVES_CHUNK_TOTAL\": 1, \"SLAVES\": [" +
                            currentBatch + "]}";
       if (singleProbe.length() > safePayloadLimit) {
-        Serial.printf("[MQTT] WARN single SLAVE payload too large. CH=%d dropped (len=%d, limit=%d)\n",
+        Console.printf("[MQTT] WARN single SLAVE payload too large. CH=%d dropped (len=%d, limit=%d)\n",
                       i + 1, singleProbe.length(), safePayloadLimit);
         currentBatch = "";
       }
@@ -572,7 +734,7 @@ void MQTTService::publish() {
       String singleProbe = jsonBase +
                            ", \"SLAVES_CHUNK\": 1, \"SLAVES_CHUNK_TOTAL\": 1, \"SLAVES\": [" +
                            slaveObjects[i] + "]}";
-      Serial.printf("[MQTT] WARN single SLAVE payload too large. CH=%d dropped (len=%d, limit=%d)\n",
+      Console.printf("[MQTT] WARN single SLAVE payload too large. CH=%d dropped (len=%d, limit=%d)\n",
                     i + 1, singleProbe.length(), safePayloadLimit);
     }
   }
@@ -583,7 +745,7 @@ void MQTTService::publish() {
   }
 
   if (batchCount == 0) {
-    Serial.println("[MQTT] WARN all SLAVES dropped during split, sending master-only payload");
+    Console.println("[MQTT] WARN all SLAVES dropped during split, sending master-only payload");
     String fallbackJson = jsonBase + "}";
     publishPayload(fallbackJson, "split-fallback-no-slaves");
     return;
@@ -600,6 +762,15 @@ void MQTTService::publish() {
 }
 
 void MQTTService::loop() {
+  if (useEsp) {
+    // Hand messages received by the esp-mqtt task to the same callback as PubSubClient.
+    EspRxMsg* m = nullptr;
+    while (rxQueue && xQueueReceive((QueueHandle_t)rxQueue, &m, 0) == pdTRUE) {
+      callback(const_cast<char*>(m->topic.c_str()), (byte*)m->data.c_str(), m->data.length());
+      delete m;
+    }
+    return;
+  }
   if (!client.connected()) {
     connected = false;
     reconnect(configManager.getConfig().mqttClientId, 

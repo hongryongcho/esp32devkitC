@@ -2,24 +2,29 @@
 #define IOEXPANDER_H
 
 #include <Wire.h>
-#include <TCA9534.h>
 
+// I/O board expanders 0x20 (FET), 0x21 (IO: P0-P3 board ID in, P4-P7 LED out), 0x22 (Relay) are
+// PCF8574 (confirmed 2026-12-04). PCF8574 has no registers: every byte written goes straight to the
+// 8 pins, a read returns the 8 pin levels. Pins used as inputs must be written 1 (quasi-bidirectional).
+// Never send TCA9534-style register bytes (0x00..0x03): they become output values.
 class IOExpander {
 public:
-    IOExpander(uint8_t address, TCA9534::Config config, TCA9534::Polarity polarity);
+    IOExpander(uint8_t address, uint8_t inputMask = 0x00);
     void begin(TwoWire &wire = Wire);
     void write(uint8_t pin, bool level);
     void writePort(uint8_t value);
-    uint8_t readAll();
-    uint8_t getConfig();      // Config 레지스터 값 읽기
-    uint8_t getPolarity();    // Polarity 레지스터 값 읽기
+    uint8_t readAll();                 // pin levels (1-byte read, no write)
     uint8_t getOutputShadow() const;
+    bool isAttached() const { return attached; }
 private:
+    void push();
     uint8_t addr;
-    TCA9534::Config cfg;
-    TCA9534::Polarity pol;
-    TCA9534 ioex;
+    uint8_t inputMask;                 // pins kept at 1 so they can be read as inputs
     uint8_t outputShadow;
+    TwoWire* bus = nullptr;
+    // begin() not called (no I/O board, HwMode NOHW/SIM, relay-only diagnostics): no bus access,
+    // only the shadow is updated.
+    bool attached = false;
 };
 
 extern IOExpander ioEx_FET;

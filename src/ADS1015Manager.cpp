@@ -1,3 +1,4 @@
+#include "Console.h"
 #include "ADS1015Manager.h"
 #include "IOBoard.h"
 #include "main.h"
@@ -7,8 +8,8 @@ ADS1015Manager ads1015Manager;
 void ADS1015Manager::init() {
     for (int i = 0; i < 2; i++) {
         if (!ads[i].begin(ads_addresses[i])) {
-            Serial.print("Failed to initialize ADS1015 at address ");
-            Serial.println(ads_addresses[i], HEX);
+            Console.print("Failed to initialize ADS1015 at address ");
+            Console.println(ads_addresses[i], HEX);
             // while (1);
             return;
         }
@@ -16,9 +17,9 @@ void ADS1015Manager::init() {
         // PGA 설정 (±6.144V 범위로 설정 - 0V~5V 측정용)
         ads[i].setGain(GAIN_TWOTHIRDS);  // ±6.144V range (1 bit = 3mV)
         
-        Serial.print("ADS1015 initialized at address ");
-        Serial.print(ads_addresses[i], HEX);
-        Serial.println(" with ±6.144V range (0-5V measurement)");
+        Console.print("ADS1015 initialized at address ");
+        Console.print(ads_addresses[i], HEX);
+        Console.println(" with ±6.144V range (0-5V measurement)");
     }
 }
 
@@ -41,7 +42,7 @@ void ADS1015Manager::readAllChannels() {
             
             // 디버깅 정보 출력 (5초마다, 첫 번째 채널만)
             // if (shouldDebug && channel == 0) {
-            //     Serial.printf("ADS1015[0x%02X][%d]: Raw=%d(0x%04X) Voltage=%.3fV\n", 
+            //     Console.printf("ADS1015[0x%02X][%d]: Raw=%d(0x%04X) Voltage=%.3fV\n", 
             //                 ads_addresses[chipIndex], channel, rawValue, rawValue, voltage);
             // }
             
@@ -64,7 +65,7 @@ void ADS1015Manager::updateData() {
 
 float ADS1015Manager::getVoltage(int chipIndex, int channel) {
     if (chipIndex < 0 || chipIndex >= 2 || channel < 0 || channel >= 4) {
-        Serial.println("Invalid ADS1015 channel index");
+        Console.println("Invalid ADS1015 channel index");
         return -1.0;
     }
     return ioBoard.ads1015_adc[chipIndex * 4 + channel];
